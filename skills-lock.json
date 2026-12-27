@@ -1,0 +1,25 @@
+{
+  "source": "https://github.com/mattpocock/skills",
+  "commit": "688f28b1fffc493a91d0d92f4a41ec1a8a853194",
+  "profile": "core-plus-spec-flow-gemini-lean",
+  "skills": {
+    "setup-matt-pocock-skills": "skills/engineering/setup-matt-pocock-skills",
+    "grill-with-docs": "skills/engineering/grill-with-docs",
+    "grilling": "skills/productivity/grilling",
+    "domain-modeling": "skills/engineering/domain-modeling",
+    "codebase-design": "skills/engineering/codebase-design",
+    "tdd": "skills/engineering/tdd",
+    "diagnosing-bugs": "skills/engineering/diagnosing-bugs",
+    "code-review": "skills/engineering/code-review",
+    "handoff": "skills/productivity/handoff",
+    "to-spec": "skills/engineering/to-spec",
+    "to-tickets": "skills/engineering/to-tickets",
+    "implement": "skills/engineering/implement",
+    "retro": "skills/engineering/retro",
+    "writing-for-agents": "skills/productivity/writing-for-agents"
+  },
+  "dependencies_included": {
+    "codebase-design": "referenced by tdd",
+    "writing-for-agents": "required by retro"
+  }
+}
