@@ -1,13 +1,14 @@
-from datetime import time
+from datetime import datetime, time
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pytest
 import yaml
 from pydantic import ValidationError
 
-from anti_bird.config import load_config
-from anti_bird.domain import Point
+from anti_bird.config import format_validation_error, load_config
+from anti_bird.domain import BoundingBox, Detection, Frame, Point, PulseSegment
 
 
 def _valid_raw_config() -> dict[str, Any]:
@@ -184,7 +185,10 @@ def test_load_config_rejects_unquoted_yaml_sexagesimal_time(tmp_path: Path) -> N
         load_config(config_file)
 
 
-@pytest.mark.parametrize("bad_time", ["25:00", "12:60", "6:00", "06:00:00", "06:00\n", "morning"])
+@pytest.mark.parametrize(
+    "bad_time",
+    ["25:00", "12:60", "6:00", "06:00:00", "06:00\n", "٠٦:٠٠", "morning"],
+)
 def test_load_config_rejects_invalid_active_window_time_strings(
     tmp_path: Path,
     bad_time: str,
@@ -288,12 +292,6 @@ def test_load_config_rejects_yaml_literal_inf_and_nan(tmp_path: Path) -> None:
 
 
 def test_domain_value_objects_reject_non_finite_floats() -> None:
-    from datetime import datetime
-
-    import numpy as np
-
-    from anti_bird.domain import BoundingBox, Detection, Frame, PulseSegment
-
     valid_box = BoundingBox(x1=0.0, y1=0.0, x2=10.0, y2=10.0)
     blank = np.zeros((2, 2, 3), dtype=np.uint8)
     now = datetime(2026, 12, 29, 10, 0, 0)
@@ -318,8 +316,6 @@ def test_format_validation_error_redacts_invalid_active_window_values(
     tmp_path: Path,
     bad_start: str,
 ) -> None:
-    from anti_bird.config import format_validation_error
-
     raw = _valid_raw_config()
     raw["active_window"]["start"] = bad_start
     config_file = _write_yaml(tmp_path / "bad.yaml", raw)

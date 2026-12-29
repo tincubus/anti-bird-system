@@ -11,7 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 
 from anti_bird.domain import Point, Polygon
 
-_HH_MM_PATTERN = re.compile(r"\d{2}:\d{2}")
+_HH_MM_PATTERN = re.compile(r"[0-9]{2}:[0-9]{2}")
 
 
 class _StrictModel(BaseModel):
@@ -137,21 +137,21 @@ def format_validation_error(exc: ValidationError) -> str:
 
 
 def format_yaml_error(exc: yaml.YAMLError) -> str:
-    """Format YAML syntax errors using only problem and line/column metadata."""
-    if isinstance(exc, yaml.MarkedYAMLError):
-        problem = exc.problem or "Invalid YAML syntax"
-        if exc.problem_mark is not None:
-            line = exc.problem_mark.line + 1
-            column = exc.problem_mark.column + 1
-            return f"{problem} (line {line}, column {column})."
-        return f"{problem}."
+    """Format YAML syntax errors using only line/column metadata (never raw text or problem)."""
+    if isinstance(exc, yaml.MarkedYAMLError) and exc.problem_mark is not None:
+        line = exc.problem_mark.line + 1
+        column = exc.problem_mark.column + 1
+        return f"Invalid YAML syntax (line {line}, column {column})."
     return "Invalid YAML syntax."
 
 
 def load_config(path: Path) -> AppConfig:
     """Load and validate non-secret YAML configuration from disk."""
     raw_text = path.read_text(encoding="utf-8")
-    parsed = yaml.safe_load(raw_text)
+    try:
+        parsed = yaml.safe_load(raw_text)
+    except (ValueError, KeyError, AttributeError) as exc:
+        raise ValueError("Invalid YAML value in configuration.") from exc
     if not isinstance(parsed, dict):
         raise ValueError(f"Configuration file {path} must contain a YAML mapping at the root.")
     return AppConfig.model_validate(parsed)

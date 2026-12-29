@@ -96,7 +96,7 @@ def replay(
         typer.echo(f"Error: Invalid configuration: {format_validation_error(exc)}", err=True)
         raise typer.Exit(code=1) from exc
     except yaml.YAMLError as exc:
-        typer.echo(f"Error: Invalid YAML configuration: {format_yaml_error(exc)}", err=True)
+        typer.echo(f"Error: {format_yaml_error(exc)}", err=True)
         raise typer.Exit(code=1) from exc
     except (OSError, ValueError) as exc:
         typer.echo(f"Error: {exc}", err=True)

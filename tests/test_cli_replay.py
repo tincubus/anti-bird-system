@@ -181,6 +181,13 @@ def test_cli_replay_exits_nonzero_for_corrupt_media_config_dir_and_bad_interval(
     [
         'tapo_password: "super-secret-value\n',
         "tapo_password: super-secret-value: oops\n",
+        "tapo_password: *super-secret-value\n",
+        "tapo_password: !super-secret-value\n",
+        "tapo_password: !super-secret!foo bar\n",
+        "tapo_password: !!int super-secret-value\n",
+        "tapo_password: !!float super-secret-value\n",
+        "tapo_password: !!bool super-secret-value\n",
+        "tapo_password: !!timestamp super-secret-value\n",
     ],
 )
 def test_cli_replay_redacts_secrets_in_yaml_syntax_errors(
@@ -196,7 +203,7 @@ def test_cli_replay_redacts_secrets_in_yaml_syntax_errors(
 
     assert result.exit_code == 1
     assert "error:" in result.output.lower()
-    assert "super-secret-value" not in result.output
+    assert "super-secret" not in result.output.lower()
 
 
 def test_local_media_source_sorts_images_deterministically_and_advances_timestamps(
