@@ -7,11 +7,11 @@ from datetime import datetime, time
 from pathlib import Path
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from anti_bird.domain import Point, Polygon
 
-_HH_MM_PATTERN = re.compile(r"^\d{2}:\d{2}$")
+_HH_MM_PATTERN = re.compile(r"\d{2}:\d{2}")
 
 
 class _StrictModel(BaseModel):
@@ -21,8 +21,8 @@ class _StrictModel(BaseModel):
 class PointConfig(_StrictModel):
     """Vertex coordinate in YAML configuration."""
 
-    x: float
-    y: float
+    x: float = Field(allow_inf_nan=False)
+    y: float = Field(allow_inf_nan=False)
 
     def to_point(self) -> Point:
         return Point(x=self.x, y=self.y)
@@ -41,11 +41,15 @@ class ConfirmedPresenceConfig(_StrictModel):
     """Sliding-window Confirmed Presence thresholds."""
 
     min_detections: int = Field(ge=1)
-    window_seconds: float = Field(gt=0.0)
+    window_seconds: float = Field(gt=0.0, allow_inf_nan=False)
 
 
 class ActiveWindowConfig(_StrictModel):
-    """Local wall-clock Active Window with [start, end) semantics."""
+    """Local wall-clock Active Window with [start, end) semantics.
+
+    When `start == end`, the window is active 24/7.
+    When `start > end`, the window wraps overnight across midnight.
+    """
 
     start: time
     end: time
@@ -58,7 +62,7 @@ class ActiveWindowConfig(_StrictModel):
                 'Active Window times must be quoted "HH:MM" strings '
                 "(unquoted values may be parsed as integers by YAML)."
             )
-        if not _HH_MM_PATTERN.match(value):
+        if not _HH_MM_PATTERN.fullmatch(value):
             raise ValueError(f'Active Window time must use "HH:MM" format, got {value!r}.')
         hour_str, minute_str = value.split(":")
         hour = int(hour_str)
@@ -79,10 +83,10 @@ class ActiveWindowConfig(_StrictModel):
 class PulseConfig(_StrictModel):
     """Relay-safe Deterrence Pulse duration and segment bounds (ADR-0002)."""
 
-    min_on_seconds: float = Field(ge=3.0)
-    max_on_seconds: float = Field(ge=3.0)
-    min_off_seconds: float = Field(ge=3.0)
-    max_off_seconds: float = Field(ge=3.0)
+    min_on_seconds: float = Field(ge=3.0, allow_inf_nan=False)
+    max_on_seconds: float = Field(ge=3.0, allow_inf_nan=False)
+    min_off_seconds: float = Field(ge=3.0, allow_inf_nan=False)
+    max_off_seconds: float = Field(ge=3.0, allow_inf_nan=False)
     min_segments: int = Field(ge=1)
     max_segments: int = Field(ge=1)
 
@@ -116,10 +120,20 @@ class AppConfig(_StrictModel):
     protected_zone: ProtectedZoneConfig
     confirmed_presence: ConfirmedPresenceConfig
     active_window: ActiveWindowConfig
-    cooldown_seconds: float = Field(ge=0.0)
+    cooldown_seconds: float = Field(ge=0.0, allow_inf_nan=False)
     max_activations_per_hour: int = Field(ge=1)
     pulse: PulseConfig
     detector: DetectorConfig = Field(default_factory=DetectorConfig)
+
+
+def format_validation_error(exc: ValidationError) -> str:
+    """Format Pydantic validation errors without echoing potentially sensitive input values."""
+    parts: list[str] = []
+    for error in exc.errors(include_input=False):
+        location = ".".join(str(segment) for segment in error["loc"])
+        prefix = f"{location}: " if location else ""
+        parts.append(f"{prefix}{error['msg']}")
+    return "; ".join(parts)
 
 
 def load_config(path: Path) -> AppConfig:

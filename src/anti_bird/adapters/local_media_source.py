@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Iterator
 from datetime import timedelta
 from pathlib import Path
@@ -28,8 +29,10 @@ class LocalMediaSource:
     ) -> None:
         if not path.exists():
             raise FileNotFoundError(f"Media path not found: {path}")
-        if frame_interval_seconds is not None and frame_interval_seconds <= 0.0:
-            raise ValueError("frame_interval_seconds must be > 0.")
+        if frame_interval_seconds is not None and (
+            not math.isfinite(frame_interval_seconds) or frame_interval_seconds <= 0.0
+        ):
+            raise ValueError("frame_interval_seconds must be finite and > 0.")
 
         self._path = path
         self._clock = clock
@@ -86,10 +89,13 @@ class LocalMediaSource:
             return
 
         fps = float(self._capture.get(cv2.CAP_PROP_FPS))
+        default_interval = (
+            1.0 / fps if math.isfinite(fps) and fps > 0.0 else _DEFAULT_IMAGE_INTERVAL_SECONDS
+        )
         interval = (
             self._frame_interval_seconds
             if self._frame_interval_seconds is not None
-            else (1.0 / fps if fps > 0.0 else _DEFAULT_IMAGE_INTERVAL_SECONDS)
+            else default_interval
         )
         sequence = 0
         while True:

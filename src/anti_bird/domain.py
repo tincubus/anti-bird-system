@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
@@ -19,6 +20,10 @@ class Point:
     x: float
     y: float
 
+    def __post_init__(self) -> None:
+        if not (math.isfinite(self.x) and math.isfinite(self.y)):
+            raise ValueError("Point coordinates must be finite numbers.")
+
 
 @dataclass(frozen=True)
 class BoundingBox:
@@ -30,6 +35,8 @@ class BoundingBox:
     y2: float
 
     def __post_init__(self) -> None:
+        if not all(math.isfinite(coord) for coord in (self.x1, self.y1, self.x2, self.y2)):
+            raise ValueError("BoundingBox coordinates must be finite numbers.")
         if self.x2 < self.x1:
             raise ValueError(f"BoundingBox x2 ({self.x2}) must be >= x1 ({self.x1}).")
         if self.y2 < self.y1:
@@ -109,6 +116,8 @@ class PulseSegment:
     off_seconds: float
 
     def __post_init__(self) -> None:
+        if not (math.isfinite(self.on_seconds) and math.isfinite(self.off_seconds)):
+            raise ValueError("PulseSegment durations must be finite numbers.")
         if self.on_seconds <= 0.0:
             raise ValueError(f"PulseSegment on_seconds ({self.on_seconds}) must be > 0.")
         if self.off_seconds < 0.0:

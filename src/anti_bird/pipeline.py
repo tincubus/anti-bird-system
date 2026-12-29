@@ -43,8 +43,8 @@ class DetectionPipeline:
         pulses_fired = 0
         decision_counts: dict[DecisionKind, int] = {}
 
-        self._actuator.startup_safe_off()
         try:
+            self._actuator.startup_safe_off()
             for frame in self._frame_source.frames():
                 detections = self._detector.detect(frame)
                 decision = self._policy.evaluate(detections)

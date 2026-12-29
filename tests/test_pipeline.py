@@ -255,14 +255,20 @@ def test_multiple_birds_in_single_frame_count_as_one_presence_observation() -> N
 
 
 def test_daytime_active_window_enforces_half_open_bounds_and_clears_stale_presence() -> None:
-    # Active window is [06:00, 19:00)
-    base = datetime(2026, 12, 29, 0, 0, 0)
+    # Active window is [06:00, 19:00); verify exact start included, start-1s excluded,
+    # exact end excluded, and stale presence cleared across quiet hours even when
+    # monotonic elapsed time remains within window_seconds.
+    day1 = datetime(2026, 12, 29, 0, 0, 0)
+    day2 = datetime(2026, 12, 30, 0, 0, 0)
     steps = [
-        (base.replace(hour=5, minute=59, second=58), 0.0),  # outside
-        (base.replace(hour=5, minute=59, second=59), 1.0),  # outside
-        (base.replace(hour=6, minute=0, second=0), 2.0),  # inside (1/3)
-        (base.replace(hour=6, minute=0, second=1), 3.0),  # inside (2/3)
-        (base.replace(hour=19, minute=0, second=0), 4.0),  # outside exact end
+        (day1.replace(hour=5, minute=59, second=59), 0.0),  # outside exact start-1s
+        (day1.replace(hour=6, minute=0, second=0), 1.0),  # inside exact start (1/3)
+        (day1.replace(hour=6, minute=0, second=1), 2.0),  # inside (2/3)
+        (day1.replace(hour=19, minute=0, second=0), 3.0),  # outside exact end -> clears hits
+        # Still within window_seconds=5.0 of mono=1.0 & 2.0; must NOT trigger on 1st hit
+        (day2.replace(hour=6, minute=0, second=2), 4.0),  # inside (1/3, stale cleared)
+        (day2.replace(hour=6, minute=0, second=3), 5.0),  # inside (2/3)
+        (day2.replace(hour=6, minute=0, second=4), 6.0),  # inside (3/3 -> trigger)
     ]
     clock = VirtualClock(start_wall=steps[0][0], start_monotonic=0.0)
     source = FakeFrameSource(clock, steps)
@@ -276,12 +282,14 @@ def test_daytime_active_window_enforces_half_open_bounds_and_clears_stale_presen
         detector=detector,
         actuator=actuator,
         clock=clock,
+        rng=random.Random(17),
     ).run()
 
-    assert summary.pulses_fired == 0
+    assert summary.pulses_fired == 1
     assert summary.decision_counts == {
-        DecisionKind.OUTSIDE_ACTIVE_WINDOW: 3,
-        DecisionKind.UNCONFIRMED_PRESENCE: 2,
+        DecisionKind.OUTSIDE_ACTIVE_WINDOW: 2,
+        DecisionKind.UNCONFIRMED_PRESENCE: 4,
+        DecisionKind.TRIGGERED: 1,
     }
 
 
@@ -290,10 +298,10 @@ def test_overnight_active_window_wraps_across_midnight() -> None:
     day1 = datetime(2026, 12, 29, 0, 0, 0)
     day2 = datetime(2026, 12, 30, 0, 0, 0)
     steps = [
-        (day1.replace(hour=12, minute=0, second=0), 0.0),  # outside
-        (day1.replace(hour=23, minute=59, second=59), 1.0),  # inside (1/3)
-        (day2.replace(hour=0, minute=0, second=0), 2.0),  # inside (2/3)
-        (day2.replace(hour=0, minute=0, second=1), 3.0),  # inside (3/3 -> trigger)
+        (day1.replace(hour=21, minute=59, second=59), 0.0),  # outside exact start-1s
+        (day1.replace(hour=22, minute=0, second=0), 1.0),  # inside exact start (1/3)
+        (day1.replace(hour=23, minute=59, second=59), 2.0),  # inside (2/3)
+        (day2.replace(hour=0, minute=0, second=0), 3.0),  # inside (3/3 -> trigger)
         (day2.replace(hour=5, minute=0, second=0), 4.0),  # outside exact end
     ]
     clock = VirtualClock(start_wall=steps[0][0], start_monotonic=0.0)
@@ -352,12 +360,12 @@ def test_cooldown_uses_monotonic_clock_and_consumes_pre_trigger_window() -> None
         (base, 0.0),  # 1/3
         (base, 0.5),  # 2/3
         (base, 1.0),  # 3/3 -> TRIGGER #1
-        # Wall clock jumps forward +2 hours, monotonic only +1.5s (< 2.0s cooldown)
+        # Wall clock jumps forward +2 hours, monotonic only +1.9s (< 2.0s cooldown)
         (base + timedelta(hours=2), 2.5),  # 1/3 post-trigger
         (base + timedelta(hours=2), 2.6),  # 2/3 post-trigger
-        (base + timedelta(hours=2), 2.7),  # 3/3 -> COOLDOWN_ACTIVE
-        # Now cooldown expires at mono=3.0, but pre-trigger hits were consumed
-        (base + timedelta(hours=2), 3.1),  # 4th post-trigger -> TRIGGER #2
+        (base + timedelta(hours=2), 2.9),  # 3/3 -> COOLDOWN_ACTIVE
+        # Exact cooldown expiry boundary: 3.0 - 1.0 == 2.0s -> TRIGGER #2
+        (base + timedelta(hours=2), 3.0),  # 4th post-trigger -> TRIGGER #2
     ]
     clock = VirtualClock(start_wall=base, start_monotonic=0.0)
     source = FakeFrameSource(clock, steps)
@@ -492,13 +500,22 @@ def test_pulse_generation_is_deterministic_for_same_seed() -> None:
     assert len(first) == 1
 
 
+class _FailingStartupActuator(DryRunActuator):
+    def startup_safe_off(self) -> None:
+        super().startup_safe_off()
+        raise RuntimeError("Actuator startup failure")
+
+
 class _FailingFireActuator(DryRunActuator):
     def fire(self, pulse: DeterrencePulse) -> None:
         super().fire(pulse)
         raise RuntimeError("Actuator fire failure")
 
 
-@pytest.mark.parametrize("failure_mode", ["source", "detector", "actuator_fire", "source_close"])
+@pytest.mark.parametrize(
+    "failure_mode",
+    ["actuator_startup", "source", "detector", "actuator_fire", "source_close"],
+)
 def test_pipeline_always_calls_shutdown_off_and_closes_source_on_errors(
     failure_mode: str,
 ) -> None:
@@ -517,9 +534,12 @@ def test_pipeline_always_calls_shutdown_off_and_closes_source_on_errors(
         {0: (bird,), 1: (bird,), 2: (bird,)},
         fail_on_seq=1 if failure_mode == "detector" else None,
     )
-    actuator: DryRunActuator = (
-        _FailingFireActuator() if failure_mode == "actuator_fire" else DryRunActuator()
-    )
+    if failure_mode == "actuator_startup":
+        actuator: DryRunActuator = _FailingStartupActuator()
+    elif failure_mode == "actuator_fire":
+        actuator = _FailingFireActuator()
+    else:
+        actuator = DryRunActuator()
 
     with pytest.raises(RuntimeError):
         DetectionPipeline(

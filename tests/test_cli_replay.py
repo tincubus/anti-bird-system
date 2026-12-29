@@ -3,6 +3,7 @@ from pathlib import Path
 
 import cv2
 import numpy as np
+import pytest
 from typer.testing import CliRunner
 
 from anti_bird.adapters.local_media_source import LocalMediaSource
@@ -67,7 +68,9 @@ def test_cli_replay_processes_image_directory_and_prints_summary(tmp_path: Path)
     (media_dir / "notes.txt").write_text("ignore me", encoding="utf-8")
     config_file = _write_config(tmp_path)
 
-    result = CliRunner().invoke(app, ["replay", str(media_dir), "--config", str(config_file)])
+    result = CliRunner().invoke(
+        app, ["replay", str(media_dir), "--config", str(config_file), "--frame-interval", "0.5"]
+    )
 
     assert result.exit_code == 0, result.output
     assert "Frames processed: 3" in result.output
@@ -122,10 +125,54 @@ def test_cli_replay_exits_nonzero_for_missing_path_empty_dir_and_bad_config(
     media_dir = tmp_path / "one"
     media_dir.mkdir()
     _write_solid_image(media_dir / "img.png", 10)
-    bad_config = _write_config(tmp_path, _VALID_CONFIG_YAML + "tapo_password: secret\n")
+    secret_value = "super-secret-value"
+    bad_config = _write_config(tmp_path, _VALID_CONFIG_YAML + f'tapo_password: "{secret_value}"\n')
     bad = runner.invoke(app, ["replay", str(media_dir), "--config", str(bad_config)])
     assert bad.exit_code != 0
     assert "tapo_password" in bad.output
+    assert secret_value not in bad.output
+
+
+def test_cli_replay_exits_nonzero_for_corrupt_media_config_dir_and_bad_interval(
+    tmp_path: Path,
+) -> None:
+    config_file = _write_config(tmp_path)
+    runner = CliRunner()
+
+    corrupt_img = tmp_path / "corrupt.png"
+    corrupt_img.write_bytes(b"not-a-valid-png")
+    img_result = runner.invoke(app, ["replay", str(corrupt_img), "--config", str(config_file)])
+    assert img_result.exit_code != 0
+    assert "unable to read image" in img_result.output.lower()
+
+    corrupt_video = tmp_path / "corrupt.avi"
+    corrupt_video.write_bytes(b"not-a-valid-video")
+    vid_result = runner.invoke(app, ["replay", str(corrupt_video), "--config", str(config_file)])
+    assert vid_result.exit_code != 0
+    assert "unable to open video" in vid_result.output.lower()
+
+    dir_config = tmp_path / "config_dir"
+    dir_config.mkdir()
+    cfg_result = runner.invoke(app, ["replay", str(corrupt_img), "--config", str(dir_config)])
+    assert cfg_result.exit_code != 0
+    assert "error:" in cfg_result.output.lower()
+
+    media_dir = tmp_path / "valid_dir"
+    media_dir.mkdir()
+    _write_solid_image(media_dir / "img.png", 10)
+    for bad_interval in ("0", "nan", "inf"):
+        bad_iv = runner.invoke(
+            app,
+            [
+                "replay",
+                str(media_dir),
+                "--config",
+                str(config_file),
+                "--frame-interval",
+                bad_interval,
+            ],
+        )
+        assert bad_iv.exit_code != 0
 
 
 def test_local_media_source_sorts_images_deterministically_and_advances_timestamps(
@@ -152,6 +199,63 @@ def test_local_media_source_sorts_images_deterministically_and_advances_timestam
         datetime(2026, 12, 29, 9, 0, 4),
     ]
     assert [int(frame.image[0, 0, 0]) for frame in frames] == [50, 200, 125]
+
+
+@pytest.mark.parametrize("bad_interval", [0.0, -1.0, float("nan"), float("inf")])
+def test_local_media_source_rejects_invalid_frame_interval(
+    tmp_path: Path,
+    bad_interval: float,
+) -> None:
+    image_path = tmp_path / "img.png"
+    _write_solid_image(image_path, 10)
+    clock = VirtualClock(start_wall=datetime(2026, 12, 29, 9, 0, 0), start_monotonic=0.0)
+
+    with pytest.raises(ValueError, match="frame_interval_seconds"):
+        LocalMediaSource(image_path, clock=clock, frame_interval_seconds=bad_interval)
+
+
+@pytest.mark.parametrize("reported_fps", [0.0, -5.0, float("nan"), float("inf")])
+def test_local_media_source_falls_back_to_one_second_for_invalid_video_fps(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    reported_fps: float,
+) -> None:
+    video_path = tmp_path / "weird_fps.avi"
+    video_path.write_bytes(b"placeholder")
+    dummy_frame = np.zeros((4, 4, 3), dtype=np.uint8)
+
+    class _FakeCapture:
+        def __init__(self) -> None:
+            self._remaining = 2
+            self.released = False
+
+        def isOpened(self) -> bool:  # noqa: N802
+            return True
+
+        def get(self, _prop: int) -> float:
+            return reported_fps
+
+        def read(self) -> tuple[bool, np.ndarray[tuple[int, ...], np.dtype[np.uint8]]]:
+            if self._remaining <= 0:
+                return False, dummy_frame
+            self._remaining -= 1
+            return True, dummy_frame
+
+        def release(self) -> None:
+            self.released = True
+
+    fake_cap = _FakeCapture()
+    monkeypatch.setattr(cv2, "VideoCapture", lambda _path: fake_cap)
+    clock = VirtualClock(start_wall=datetime(2026, 12, 29, 9, 0, 0), start_monotonic=5.0)
+
+    source = LocalMediaSource(video_path, clock=clock)
+    try:
+        frames = list(source.frames())
+    finally:
+        source.close()
+
+    assert fake_cap.released is True
+    assert [frame.monotonic_time for frame in frames] == [5.0, 6.0]
 
 
 def test_local_media_source_uses_video_fps_spacing_when_interval_omitted(

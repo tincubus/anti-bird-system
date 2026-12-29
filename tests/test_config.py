@@ -184,7 +184,7 @@ def test_load_config_rejects_unquoted_yaml_sexagesimal_time(tmp_path: Path) -> N
         load_config(config_file)
 
 
-@pytest.mark.parametrize("bad_time", ["25:00", "12:60", "6:00", "06:00:00", "morning"])
+@pytest.mark.parametrize("bad_time", ["25:00", "12:60", "6:00", "06:00:00", "06:00\n", "morning"])
 def test_load_config_rejects_invalid_active_window_time_strings(
     tmp_path: Path,
     bad_time: str,
@@ -202,6 +202,8 @@ def test_load_config_rejects_invalid_active_window_time_strings(
     [
         ("confirmed_presence", "min_detections", 0),
         ("confirmed_presence", "window_seconds", 0.0),
+        ("confirmed_presence", "window_seconds", float("inf")),
+        ("confirmed_presence", "window_seconds", float("nan")),
         ("detector", "bird_labels", []),
         ("detector", "bird_labels", ["bird", "   "]),
     ],
@@ -222,7 +224,12 @@ def test_load_config_rejects_invalid_policy_and_detector_fields(
 
 @pytest.mark.parametrize(
     ("field", "value"),
-    [("cooldown_seconds", -1.0), ("max_activations_per_hour", 0)],
+    [
+        ("cooldown_seconds", -1.0),
+        ("cooldown_seconds", float("inf")),
+        ("cooldown_seconds", float("nan")),
+        ("max_activations_per_hour", 0),
+    ],
 )
 def test_load_config_rejects_invalid_rate_limits(
     tmp_path: Path,
@@ -235,6 +242,63 @@ def test_load_config_rejects_invalid_rate_limits(
 
     with pytest.raises(ValidationError):
         load_config(config_file)
+
+
+@pytest.mark.parametrize("bad_float", [float("inf"), float("-inf"), float("nan")])
+@pytest.mark.parametrize(
+    "pulse_field",
+    ["min_on_seconds", "max_on_seconds", "min_off_seconds", "max_off_seconds"],
+)
+def test_load_config_rejects_non_finite_pulse_floats(
+    tmp_path: Path,
+    pulse_field: str,
+    bad_float: float,
+) -> None:
+    raw = _valid_raw_config()
+    raw["pulse"][pulse_field] = bad_float
+    config_file = _write_yaml(tmp_path / "bad.yaml", raw)
+
+    with pytest.raises(ValidationError):
+        load_config(config_file)
+
+
+@pytest.mark.parametrize("bad_float", [float("inf"), float("-inf"), float("nan")])
+@pytest.mark.parametrize("coord", ["x", "y"])
+def test_load_config_rejects_non_finite_polygon_vertices(
+    tmp_path: Path,
+    coord: str,
+    bad_float: float,
+) -> None:
+    raw = _valid_raw_config()
+    raw["protected_zone"]["vertices"][0][coord] = bad_float
+    config_file = _write_yaml(tmp_path / "bad.yaml", raw)
+
+    with pytest.raises(ValidationError):
+        load_config(config_file)
+
+
+def test_load_config_rejects_yaml_literal_inf_and_nan(tmp_path: Path) -> None:
+    for literal in (".inf", ".nan"):
+        config_file = tmp_path / f"bad_{literal.strip('.')}.yaml"
+        dumped = yaml.safe_dump(_valid_raw_config())
+        content = dumped.replace("cooldown_seconds: 60.0", f"cooldown_seconds: {literal}")
+        config_file.write_text(content, encoding="utf-8")
+        with pytest.raises(ValidationError):
+            load_config(config_file)
+
+
+def test_domain_value_objects_reject_non_finite_floats() -> None:
+    from anti_bird.domain import BoundingBox, PulseSegment
+
+    for bad_float in (float("inf"), float("-inf"), float("nan")):
+        with pytest.raises(ValueError, match="finite"):
+            Point(x=bad_float, y=0.0)
+        with pytest.raises(ValueError, match="finite"):
+            BoundingBox(x1=0.0, y1=0.0, x2=bad_float, y2=10.0)
+        with pytest.raises(ValueError, match="finite"):
+            PulseSegment(on_seconds=bad_float, off_seconds=3.0)
+        with pytest.raises(ValueError, match="finite"):
+            PulseSegment(on_seconds=3.0, off_seconds=bad_float)
 
 
 def test_load_config_errors_on_missing_file_and_non_mapping_yaml(tmp_path: Path) -> None:
