@@ -459,6 +459,10 @@ def test_load_config_parses_motion_gate_overrides(tmp_path: Path) -> None:
         ("blur_kernel_size", 4),
         ("blur_kernel_size", True),
         ("blur_kernel_size", False),
+        ("diff_threshold", True),
+        ("diff_threshold", False),
+        ("min_changed_ratio", True),
+        ("heartbeat_seconds", True),
     ],
 )
 def test_load_config_rejects_invalid_motion_gate_fields(
