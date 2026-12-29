@@ -12,6 +12,7 @@ from pydantic import ValidationError
 
 from anti_bird.adapters.dry_run_actuator import DryRunActuator
 from anti_bird.adapters.local_media_source import LocalMediaSource
+from anti_bird.adapters.onnx_detector import OnnxYoloDetector
 from anti_bird.adapters.stub_detector import StubDetector
 from anti_bird.config import AppConfig, format_validation_error, format_yaml_error, load_config
 from anti_bird.domain import DecisionKind, Frame
@@ -25,8 +26,10 @@ app = typer.Typer(
 )
 
 
-def _build_detector(_config: AppConfig) -> ObjectDetector:
-    """Build the configured ObjectDetector seam (stub until ONNX adapter lands)."""
+def _build_detector(config: AppConfig) -> ObjectDetector:
+    """Build the configured ObjectDetector seam."""
+    if config.detector.model_path is not None:
+        return OnnxYoloDetector(config.detector)
     return StubDetector()
 
 
@@ -100,6 +103,7 @@ def replay(
         if veto_overridden:
             app_config = app_config.with_veto_disabled()
         clock = _ReplayClock(start_wall=datetime.now())
+        detector = _build_detector(app_config)
         media_source = LocalMediaSource(
             path=path,
             clock=clock,
@@ -119,7 +123,7 @@ def replay(
     pipeline = DetectionPipeline(
         config=app_config,
         frame_source=_ClockSyncedFrameSource(media_source, clock),
-        detector=_build_detector(app_config),
+        detector=detector,
         actuator=actuator,
         clock=clock,
     )

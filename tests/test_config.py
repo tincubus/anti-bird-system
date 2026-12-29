@@ -513,3 +513,265 @@ def test_load_config_accepts_motion_gate_exact_upper_bounds(tmp_path: Path) -> N
     assert config.motion_gate.diff_threshold == 255.0
     assert config.motion_gate.min_changed_ratio == 1.0
     assert config.motion_gate.blur_kernel_size == 3
+
+
+def test_load_config_detector_onnx_defaults_and_custom_overrides(tmp_path: Path) -> None:
+    default_file = _write_yaml(tmp_path / "default.yaml", _valid_raw_config())
+    default_cfg = load_config(default_file)
+
+    assert default_cfg.detector.model_path is None
+    assert default_cfg.detector.input_size == 640
+    assert default_cfg.detector.confidence_threshold == 0.25
+    assert default_cfg.detector.iou_threshold == 0.45
+    assert default_cfg.detector.bird_class_ids == {14: "bird"}
+    assert default_cfg.detector.veto_class_ids == {0: "person", 15: "cat", 16: "dog"}
+    assert default_cfg.detector.bird_labels == ("bird",)
+    assert default_cfg.safety_veto.veto_labels == ("person", "cat", "dog")
+
+    raw = _valid_raw_config()
+    raw["detector"] = {
+        "model_path": "models/custom.onnx",
+        "input_size": 320,
+        "confidence_threshold": 0.4,
+        "iou_threshold": 0.5,
+        "bird_class_ids": {2: " sparrow "},
+        "veto_class_ids": {0: " human ", 1: "fox"},
+    }
+    custom_file = _write_yaml(tmp_path / "custom.yaml", raw)
+    custom_cfg = load_config(custom_file)
+
+    assert custom_cfg.detector.model_path == (tmp_path / "models" / "custom.onnx").resolve()
+    assert custom_cfg.detector.input_size == 320
+    assert custom_cfg.detector.confidence_threshold == 0.4
+    assert custom_cfg.detector.iou_threshold == 0.5
+    assert custom_cfg.detector.bird_class_ids == {2: "sparrow"}
+    assert custom_cfg.detector.veto_class_ids == {0: "human", 1: "fox"}
+    assert custom_cfg.detector.bird_labels == ("sparrow",)
+    assert custom_cfg.safety_veto.veto_labels == ("human", "fox")
+
+
+def test_load_config_detector_preserves_explicit_labels_when_overriding_class_ids(
+    tmp_path: Path,
+) -> None:
+    raw = _valid_raw_config()
+    raw["detector"] = {
+        "bird_labels": ["bird", "pigeon"],
+        "bird_class_ids": {0: "bird", 2: "pigeon"},
+        "veto_class_ids": {1: "person", 3: "cat"},
+    }
+    raw["safety_veto"] = {"enabled": True, "veto_labels": ["person"]}
+    config_file = _write_yaml(tmp_path / "explicit.yaml", raw)
+
+    cfg = load_config(config_file)
+
+    assert cfg.detector.bird_labels == ("bird", "pigeon")
+    assert cfg.safety_veto.veto_labels == ("person",)
+
+
+def test_load_config_allows_empty_veto_class_ids_for_bird_only_model(tmp_path: Path) -> None:
+    raw = _valid_raw_config()
+    raw["detector"] = {"bird_class_ids": {0: "bird"}, "veto_class_ids": {}}
+    raw["safety_veto"] = {"enabled": False}
+    config_file = _write_yaml(tmp_path / "bird_only.yaml", raw)
+
+    cfg = load_config(config_file)
+
+    assert cfg.detector.bird_class_ids == {0: "bird"}
+    assert cfg.detector.veto_class_ids == {}
+    assert cfg.safety_veto.veto_labels == ("person", "cat", "dog")
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("model_path", ""),
+        ("model_path", "   "),
+        ("model_path", True),
+        ("input_size", 0),
+        ("input_size", -64),
+        ("input_size", True),
+        ("input_size", False),
+        ("input_size", 640.5),
+        ("confidence_threshold", -0.01),
+        ("confidence_threshold", 1.01),
+        ("confidence_threshold", float("inf")),
+        ("confidence_threshold", float("nan")),
+        ("confidence_threshold", True),
+        ("confidence_threshold", False),
+        ("iou_threshold", 0.0),
+        ("iou_threshold", -0.2),
+        ("iou_threshold", 1.01),
+        ("iou_threshold", float("inf")),
+        ("iou_threshold", float("nan")),
+        ("iou_threshold", True),
+        ("iou_threshold", False),
+        ("bird_class_ids", {}),
+        ("bird_class_ids", {-1: "bird"}),
+        ("bird_class_ids", {True: "bird"}),
+        ("bird_class_ids", {"14": "bird"}),
+        ("bird_class_ids", {1.5: "bird"}),
+        ("bird_class_ids", {14: "   "}),
+        ("bird_class_ids", {14: 123}),
+        ("bird_class_ids", ["bird"]),
+        ("veto_class_ids", {-1: "person"}),
+        ("veto_class_ids", {False: "person"}),
+        ("veto_class_ids", {"0": "person"}),
+        ("veto_class_ids", {0: ""}),
+        ("veto_class_ids", {0: None}),
+    ],
+)
+def test_load_config_rejects_invalid_detector_onnx_fields(
+    tmp_path: Path,
+    field: str,
+    value: Any,
+) -> None:
+    raw = _valid_raw_config()
+    raw["detector"] = {field: value}
+    config_file = _write_yaml(tmp_path / "bad_detector.yaml", raw)
+
+    with pytest.raises(ValidationError) as exc_info:
+        load_config(config_file)
+
+    assert f"detector.{field}" in format_validation_error(exc_info.value)
+
+
+def test_load_config_rejects_overlapping_bird_and_veto_class_ids(tmp_path: Path) -> None:
+    raw = _valid_raw_config()
+    raw["detector"] = {
+        "bird_class_ids": {0: "bird"},
+        "veto_class_ids": {0: "person"},
+    }
+    config_file = _write_yaml(tmp_path / "overlap.yaml", raw)
+
+    with pytest.raises(ValidationError, match="must not share"):
+        load_config(config_file)
+
+
+def test_load_config_redacts_secret_values_in_detector_validation_errors(tmp_path: Path) -> None:
+    secret = "super-secret-value"
+    for detector_payload in (
+        {"model_path": {"nested": secret}},
+        {"bird_class_ids": {secret: "bird"}},
+        {"veto_class_ids": {secret: "person"}},
+        {"input_size": secret},
+    ):
+        raw = _valid_raw_config()
+        raw["detector"] = detector_payload
+        config_file = _write_yaml(tmp_path / "bad_secret_detector.yaml", raw)
+
+        with pytest.raises(ValidationError) as exc_info:
+            load_config(config_file)
+
+        formatted = format_validation_error(exc_info.value)
+        assert "detector" in formatted
+        assert secret not in formatted
+
+
+def test_load_config_accepts_detector_exact_boundaries(tmp_path: Path) -> None:
+    raw = _valid_raw_config()
+    raw["detector"] = {
+        "input_size": 1,
+        "confidence_threshold": 0.0,
+        "iou_threshold": 1.0,
+        "bird_class_ids": {0: "bird"},
+        "veto_class_ids": {1: "person"},
+    }
+    config_file = _write_yaml(tmp_path / "detector_bounds.yaml", raw)
+    cfg = load_config(config_file)
+    assert cfg.detector.confidence_threshold == 0.0
+    assert cfg.detector.iou_threshold == 1.0
+
+    raw["detector"]["confidence_threshold"] = 1.0
+    config_file = _write_yaml(tmp_path / "detector_bounds_hi.yaml", raw)
+    cfg_hi = load_config(config_file)
+    assert cfg_hi.detector.confidence_threshold == 1.0
+
+
+def test_load_config_rejects_unknown_detector_keys(tmp_path: Path) -> None:
+    raw = _valid_raw_config()
+    raw["detector"] = {"model_path": "x.onnx", "rtsp_password": "secret"}
+    config_file = _write_yaml(tmp_path / "bad_detector_key.yaml", raw)
+
+    with pytest.raises(ValidationError, match="rtsp_password"):
+        load_config(config_file)
+
+
+def test_load_config_rejects_empty_veto_class_ids_when_model_and_veto_enabled(
+    tmp_path: Path,
+) -> None:
+    raw = _valid_raw_config()
+    raw["detector"] = {
+        "model_path": "bird_only.onnx",
+        "bird_class_ids": {0: "bird"},
+        "veto_class_ids": {},
+    }
+    raw["safety_veto"] = {"enabled": True}
+    config_file = _write_yaml(tmp_path / "unsafe_bird_only.yaml", raw)
+
+    with pytest.raises(ValidationError) as exc_info:
+        load_config(config_file)
+
+    assert "safety_veto.veto_labels" in format_validation_error(exc_info.value)
+
+
+def test_load_config_rejects_disjoint_explicit_veto_and_bird_labels_when_model_set(
+    tmp_path: Path,
+) -> None:
+    raw_veto = _valid_raw_config()
+    raw_veto["detector"] = {
+        "model_path": "m.onnx",
+        "bird_class_ids": {0: "bird"},
+        "veto_class_ids": {1: "person"},
+    }
+    raw_veto["safety_veto"] = {"enabled": True, "veto_labels": ["fox"]}
+    veto_file = _write_yaml(tmp_path / "disjoint_veto.yaml", raw_veto)
+    with pytest.raises(ValidationError) as veto_exc:
+        load_config(veto_file)
+    assert "safety_veto.veto_labels" in format_validation_error(veto_exc.value)
+
+    raw_bird = _valid_raw_config()
+    raw_bird["detector"] = {
+        "model_path": "m.onnx",
+        "bird_class_ids": {0: "sparrow"},
+        "bird_labels": ["pigeon"],
+        "veto_class_ids": {1: "person"},
+    }
+    bird_file = _write_yaml(tmp_path / "disjoint_bird.yaml", raw_bird)
+    with pytest.raises(ValidationError) as bird_exc:
+        load_config(bird_file)
+    assert "detector.bird_labels" in format_validation_error(bird_exc.value)
+
+
+def test_load_config_rejects_overlapping_bird_and_veto_label_strings(tmp_path: Path) -> None:
+    raw = _valid_raw_config()
+    raw["detector"] = {
+        "bird_class_ids": {0: "bird"},
+        "veto_class_ids": {1: "bird"},
+    }
+    config_file = _write_yaml(tmp_path / "overlap_labels.yaml", raw)
+
+    with pytest.raises(ValidationError, match="same label"):
+        load_config(config_file)
+
+
+def test_load_config_resolves_tilde_and_symlink_model_paths(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real_dir = tmp_path / "real_models"
+    real_dir.mkdir()
+    real_model = real_dir / "yolo.onnx"
+    real_model.write_bytes(b"placeholder")
+    link_model = tmp_path / "link.onnx"
+    link_model.symlink_to(real_model)
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    raw_tilde = _valid_raw_config()
+    raw_tilde["detector"] = {"model_path": "~/real_models/yolo.onnx"}
+    tilde_cfg = load_config(_write_yaml(tmp_path / "tilde.yaml", raw_tilde))
+    assert tilde_cfg.detector.model_path == real_model.resolve()
+
+    raw_link = _valid_raw_config()
+    raw_link["detector"] = {"model_path": str(link_model)}
+    link_cfg = load_config(_write_yaml(tmp_path / "link.yaml", raw_link))
+    assert link_cfg.detector.model_path == real_model.resolve()

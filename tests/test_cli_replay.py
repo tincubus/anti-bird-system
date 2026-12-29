@@ -10,6 +10,7 @@ from anti_bird.adapters.local_media_source import LocalMediaSource
 from anti_bird.cli import app
 from anti_bird.domain import BoundingBox, Detection
 from tests.fakes import ScriptedDetector, VirtualClock
+from tests.onnx_helpers import write_constant_yolo_model
 
 _VALID_CONFIG_YAML = """
 protected_zone:
@@ -387,3 +388,130 @@ def test_cli_replay_safety_veto_and_no_veto_flag(
     assert "--no-veto" not in disabled_run.output
     assert "Pulses fired: 1" in disabled_run.output
     assert "triggered: 1" in disabled_run.output
+
+
+def test_cli_replay_runs_real_onnx_model_and_triggers_deterrence_pulse(tmp_path: Path) -> None:
+    media_dir = tmp_path / "frames"
+    media_dir.mkdir()
+    for index in range(3):
+        _write_solid_image(media_dir / f"frame_{index}.png", 20 + index, width=64, height=64)
+
+    # Custom class map: class 0="human", class 2="sparrow" (inside Protected Zone [0..100, 0..100]).
+    raw_out = np.zeros((1, 7, 1), dtype=np.float32)
+    raw_out[0, :, 0] = [32.0, 32.0, 20.0, 20.0, 0.0, 0.0, 0.92]
+    write_constant_yolo_model(tmp_path / "bird.onnx", raw_out, input_size=64)
+
+    config_file = _write_config(
+        tmp_path,
+        _VALID_CONFIG_YAML
+        + """
+motion_gate:
+  enabled: false
+detector:
+  model_path: bird.onnx
+  input_size: 64
+  confidence_threshold: 0.5
+  bird_class_ids:
+    2: sparrow
+  veto_class_ids:
+    0: human
+""",
+    )
+
+    result = CliRunner().invoke(
+        app,
+        ["replay", str(media_dir), "--config", str(config_file), "--frame-interval", "1.0"],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "Frames processed: 3" in result.output
+    assert "Pulses fired: 1" in result.output
+    assert "unconfirmed_presence: 2" in result.output
+    assert "triggered: 1" in result.output
+
+
+def test_cli_replay_real_onnx_model_enforces_safety_veto_and_no_veto_override(
+    tmp_path: Path,
+) -> None:
+    media_dir = tmp_path / "frames"
+    media_dir.mkdir()
+    for index in range(3):
+        _write_solid_image(media_dir / f"frame_{index}.png", 10 + index, width=64, height=64)
+
+    # Identical overlapping box for both bird (class 0) and person (class 1).
+    raw_out = np.zeros((1, 6, 2), dtype=np.float32)
+    raw_out[0, :, 0] = [32.0, 32.0, 20.0, 20.0, 0.95, 0.0]
+    raw_out[0, :, 1] = [32.0, 32.0, 20.0, 20.0, 0.0, 0.85]
+    write_constant_yolo_model(tmp_path / "bird_and_person.onnx", raw_out, input_size=64)
+
+    config_file = _write_config(
+        tmp_path,
+        _VALID_CONFIG_YAML
+        + """
+motion_gate:
+  enabled: false
+detector:
+  model_path: bird_and_person.onnx
+  input_size: 64
+  confidence_threshold: 0.5
+  iou_threshold: 0.45
+  bird_class_ids:
+    0: bird
+  veto_class_ids:
+    1: person
+""",
+    )
+    runner = CliRunner()
+
+    vetoed = runner.invoke(
+        app,
+        ["replay", str(media_dir), "--config", str(config_file), "--frame-interval", "1.0"],
+    )
+    assert vetoed.exit_code == 0, vetoed.output
+    assert "Pulses fired: 0" in vetoed.output
+    assert "unconfirmed_presence: 2" in vetoed.output
+    assert "safety_veto: 1" in vetoed.output
+
+    overridden = runner.invoke(
+        app,
+        [
+            "replay",
+            str(media_dir),
+            "--config",
+            str(config_file),
+            "--frame-interval",
+            "1.0",
+            "--no-veto",
+        ],
+    )
+    assert overridden.exit_code == 0, overridden.output
+    assert "Pulses fired: 1" in overridden.output
+    assert "triggered: 1" in overridden.output
+
+
+def test_cli_replay_exits_cleanly_for_missing_and_corrupt_onnx_model(tmp_path: Path) -> None:
+    image_path = tmp_path / "frame.png"
+    _write_solid_image(image_path, 40, width=64, height=64)
+    runner = CliRunner()
+
+    missing_cfg = _write_config(
+        tmp_path,
+        _VALID_CONFIG_YAML + "detector:\n  model_path: does_not_exist.onnx\n",
+    )
+    missing = runner.invoke(app, ["replay", str(image_path), "--config", str(missing_cfg)])
+    assert missing.exit_code == 1
+    assert "error:" in missing.output.lower()
+    assert "not found" in missing.output.lower()
+    assert "Traceback" not in missing.output
+
+    corrupt_path = tmp_path / "corrupt.onnx"
+    corrupt_path.write_bytes(b"corrupt-onnx-bytes")
+    corrupt_cfg = _write_config(
+        tmp_path,
+        _VALID_CONFIG_YAML + "detector:\n  model_path: corrupt.onnx\n",
+    )
+    corrupt = runner.invoke(app, ["replay", str(image_path), "--config", str(corrupt_cfg)])
+    assert corrupt.exit_code == 1
+    assert "error:" in corrupt.output.lower()
+    assert "unable to load onnx model" in corrupt.output.lower()
+    assert "Traceback" not in corrupt.output
