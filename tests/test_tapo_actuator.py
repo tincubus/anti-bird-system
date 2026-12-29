@@ -880,7 +880,7 @@ def test_tapo_deterrent_actuator_happy_path_and_idempotent_shutdown() -> None:
 
 @pytest.mark.asyncio
 async def test_await_shielded_preserves_outer_cancel_during_drain_and_before_timeout() -> None:
-    # 1) Outer cancellation arriving during _cancel_and_drain keeps draining and re-raises.
+    # 1) Outer cancellation arriving during _cancel_and_drain keeps draining and returns True.
     drain_started = asyncio.Event()
     drain_finished = False
 
@@ -956,3 +956,97 @@ async def test_await_shielded_preserves_outer_cancel_during_drain_and_before_tim
     with pytest.raises(asyncio.CancelledError):
         await shutdown_task
     assert device.events == ["turn_off_start", "turn_off_cancelled", "disconnect"]
+
+
+@pytest.mark.asyncio
+async def test_await_shielded_no_self_capture_on_timeout_after_cancel() -> None:
+    # 1) Task whose cleanup ignores/outlives drain window is cancelled once and exits promptly.
+    started = asyncio.Event()
+    release_stubborn = asyncio.Event()
+    cancel_count = 0
+
+    async def _stubborn_coro() -> None:
+        nonlocal cancel_count
+        started.set()
+        while not release_stubborn.is_set():
+            try:
+                await release_stubborn.wait()
+            except asyncio.CancelledError:
+                cancel_count += 1
+
+    stubborn_task = asyncio.create_task(_await_shielded(_stubborn_coro(), timeout=0.05))
+    await started.wait()
+    stubborn_task.cancel()
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(stubborn_task, timeout=0.25)
+    finally:
+        release_stubborn.set()
+    assert cancel_count == 1
+
+    # 2) Task raising non-CancelledError during drain still propagates CancelledError.
+    err_started = asyncio.Event()
+
+    async def _raises_on_cancel() -> None:
+        err_started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            raise RuntimeError("cleanup boom") from None
+
+    err_task = asyncio.create_task(_await_shielded(_raises_on_cancel(), timeout=0.05))
+    await err_started.wait()
+    err_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(err_task, timeout=0.25)
+
+    # 2b) shutdown_off() also propagates CancelledError when turn_off() raises during drain.
+    off_started = asyncio.Event()
+
+    class RaiseOnCancelOffDevice(FakeTapoDevice):
+        async def turn_off(self) -> dict[str, object]:
+            self.events.append("turn_off_start")
+            off_started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                self.events.append("turn_off_kasa_error")
+                raise KasaException("off failed during cancel") from None
+            return {}
+
+    device = RaiseOnCancelOffDevice()
+    actuator = AsyncTapoActuator(
+        host="192.168.1.50",
+        credentials=_make_credentials(),
+        config=ActuatorConfig(tapo_host="192.168.1.50"),
+        device_factory=lambda _h, _c: _return_device(device),
+        shutdown_timeout_seconds=0.05,
+    )
+    await actuator._ensure_device()
+    shutdown_task = asyncio.create_task(actuator.shutdown_off())
+    await off_started.wait()
+    shutdown_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(shutdown_task, timeout=0.25)
+    assert device.events == ["turn_off_start", "turn_off_kasa_error", "disconnect"]
+
+    # 3) Outer cancellation arriving during _cancel_and_drain inside _await_shielded finishes drain.
+    drain_started = asyncio.Event()
+    drain_finished = False
+
+    async def _slow_drain_coro() -> None:
+        nonlocal drain_finished
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            drain_started.set()
+            await asyncio.sleep(0.03)
+            drain_finished = True
+            raise
+
+    drain_task = asyncio.create_task(_await_shielded(_slow_drain_coro(), timeout=0.03))
+    await drain_started.wait()
+    drain_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(drain_task, timeout=0.25)
+    assert drain_finished is True

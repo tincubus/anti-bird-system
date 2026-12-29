@@ -103,8 +103,7 @@ _DRAIN_TIMEOUT_SECONDS = 0.05
 
 def _consume_task_exception(task: asyncio.Task[Any]) -> None:
     if not task.cancelled():
-        with contextlib.suppress(Exception):
-            task.exception()
+        task.exception()
 
 
 async def _cancel_and_drain(task: asyncio.Task[Any]) -> bool:
@@ -134,39 +133,40 @@ async def _await_shielded(
     timeout: float | None = None,
 ) -> Any:
     """Run `coro` to completion even if cancelled repeatedly; cancel and drain on timeout."""
+    loop = asyncio.get_running_loop()
     task = asyncio.create_task(coro)
+    deadline = None if timeout is None else loop.time() + timeout
     cancelled = False
-    deadline = None if timeout is None else time.monotonic() + timeout
+    timed_out = False
+
     while not task.done():
         try:
             if deadline is None:
                 await asyncio.shield(task)
             else:
-                remaining = deadline - time.monotonic()
+                remaining = deadline - loop.time()
                 if remaining <= 0.0:
-                    outer_cancelled = await _cancel_and_drain(task)
-                    if cancelled or outer_cancelled:
-                        raise asyncio.CancelledError
-                    raise TimeoutError("Timed out awaiting shielded operation.")
-                try:
-                    await asyncio.wait_for(asyncio.shield(task), timeout=remaining)
-                except TimeoutError:
-                    outer_cancelled = await _cancel_and_drain(task)
-                    if cancelled or outer_cancelled:
-                        raise asyncio.CancelledError from None
-                    raise TimeoutError("Timed out awaiting shielded operation.") from None
+                    timed_out = True
+                    break
+                await asyncio.wait_for(asyncio.shield(task), timeout=remaining)
         except asyncio.CancelledError:
             cancelled = True
+        except TimeoutError:
+            if not task.done():
+                timed_out = True
+            break
 
-    if task.cancelled():
-        raise asyncio.CancelledError
-    exc = task.exception()
-    if exc is not None:
-        raise exc
-    result = task.result()
+    if timed_out:
+        outer_cancelled = await _cancel_and_drain(task)
+        if cancelled or outer_cancelled:
+            raise asyncio.CancelledError
+        raise TimeoutError("Timed out awaiting shielded operation.")
+
     if cancelled:
+        _consume_task_exception(task)
         raise asyncio.CancelledError
-    return result
+
+    return task.result()
 
 
 def enforce_relay_safe_pulse(
