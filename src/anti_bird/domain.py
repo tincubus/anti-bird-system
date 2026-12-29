@@ -97,6 +97,10 @@ class Detection:
     confidence: float
     box: BoundingBox
 
+    def __post_init__(self) -> None:
+        if not math.isfinite(self.confidence):
+            raise ValueError("Detection confidence must be a finite number.")
+
 
 @dataclass(frozen=True)
 class Frame:
@@ -106,6 +110,10 @@ class Frame:
     timestamp: datetime
     monotonic_time: float
     sequence: int
+
+    def __post_init__(self) -> None:
+        if not math.isfinite(self.monotonic_time):
+            raise ValueError("Frame monotonic_time must be a finite number.")
 
 
 @dataclass(frozen=True)

@@ -63,12 +63,12 @@ class ActiveWindowConfig(_StrictModel):
                 "(unquoted values may be parsed as integers by YAML)."
             )
         if not _HH_MM_PATTERN.fullmatch(value):
-            raise ValueError(f'Active Window time must use "HH:MM" format, got {value!r}.')
+            raise ValueError('Active Window time must use "HH:MM" format.')
         hour_str, minute_str = value.split(":")
         hour = int(hour_str)
         minute = int(minute_str)
         if not (0 <= hour <= 23 and 0 <= minute <= 59):
-            raise ValueError(f'Active Window time out of range: {value!r}.')
+            raise ValueError("Active Window time out of range (expected 00:00 to 23:59).")
         return time(hour=hour, minute=minute)
 
     def contains(self, moment: datetime) -> bool:
@@ -134,6 +134,18 @@ def format_validation_error(exc: ValidationError) -> str:
         prefix = f"{location}: " if location else ""
         parts.append(f"{prefix}{error['msg']}")
     return "; ".join(parts)
+
+
+def format_yaml_error(exc: yaml.YAMLError) -> str:
+    """Format YAML syntax errors using only problem and line/column metadata."""
+    if isinstance(exc, yaml.MarkedYAMLError):
+        problem = exc.problem or "Invalid YAML syntax"
+        if exc.problem_mark is not None:
+            line = exc.problem_mark.line + 1
+            column = exc.problem_mark.column + 1
+            return f"{problem} (line {line}, column {column})."
+        return f"{problem}."
+    return "Invalid YAML syntax."
 
 
 def load_config(path: Path) -> AppConfig:

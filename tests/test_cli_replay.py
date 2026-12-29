@@ -172,7 +172,31 @@ def test_cli_replay_exits_nonzero_for_corrupt_media_config_dir_and_bad_interval(
                 bad_interval,
             ],
         )
-        assert bad_iv.exit_code != 0
+        assert bad_iv.exit_code in (1, 2)
+        assert bad_iv.output.strip() != ""
+
+
+@pytest.mark.parametrize(
+    "bad_yaml",
+    [
+        'tapo_password: "super-secret-value\n',
+        "tapo_password: super-secret-value: oops\n",
+    ],
+)
+def test_cli_replay_redacts_secrets_in_yaml_syntax_errors(
+    tmp_path: Path,
+    bad_yaml: str,
+) -> None:
+    media_dir = tmp_path / "one"
+    media_dir.mkdir()
+    _write_solid_image(media_dir / "img.png", 10)
+    bad_config = _write_config(tmp_path, _VALID_CONFIG_YAML + bad_yaml)
+
+    result = CliRunner().invoke(app, ["replay", str(media_dir), "--config", str(bad_config)])
+
+    assert result.exit_code == 1
+    assert "error:" in result.output.lower()
+    assert "super-secret-value" not in result.output
 
 
 def test_local_media_source_sorts_images_deterministically_and_advances_timestamps(

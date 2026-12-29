@@ -288,7 +288,15 @@ def test_load_config_rejects_yaml_literal_inf_and_nan(tmp_path: Path) -> None:
 
 
 def test_domain_value_objects_reject_non_finite_floats() -> None:
-    from anti_bird.domain import BoundingBox, PulseSegment
+    from datetime import datetime
+
+    import numpy as np
+
+    from anti_bird.domain import BoundingBox, Detection, Frame, PulseSegment
+
+    valid_box = BoundingBox(x1=0.0, y1=0.0, x2=10.0, y2=10.0)
+    blank = np.zeros((2, 2, 3), dtype=np.uint8)
+    now = datetime(2026, 12, 29, 10, 0, 0)
 
     for bad_float in (float("inf"), float("-inf"), float("nan")):
         with pytest.raises(ValueError, match="finite"):
@@ -299,6 +307,29 @@ def test_domain_value_objects_reject_non_finite_floats() -> None:
             PulseSegment(on_seconds=bad_float, off_seconds=3.0)
         with pytest.raises(ValueError, match="finite"):
             PulseSegment(on_seconds=3.0, off_seconds=bad_float)
+        with pytest.raises(ValueError, match="finite"):
+            Detection(label="bird", confidence=bad_float, box=valid_box)
+        with pytest.raises(ValueError, match="finite"):
+            Frame(image=blank, timestamp=now, monotonic_time=bad_float, sequence=0)
+
+
+@pytest.mark.parametrize("bad_start", ["super-secret-value", "99:99"])
+def test_format_validation_error_redacts_invalid_active_window_values(
+    tmp_path: Path,
+    bad_start: str,
+) -> None:
+    from anti_bird.config import format_validation_error
+
+    raw = _valid_raw_config()
+    raw["active_window"]["start"] = bad_start
+    config_file = _write_yaml(tmp_path / "bad.yaml", raw)
+
+    with pytest.raises(ValidationError) as exc_info:
+        load_config(config_file)
+
+    formatted = format_validation_error(exc_info.value)
+    assert "active_window.start" in formatted
+    assert bad_start not in formatted
 
 
 def test_load_config_errors_on_missing_file_and_non_mapping_yaml(tmp_path: Path) -> None:

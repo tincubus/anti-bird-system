@@ -13,7 +13,7 @@ from pydantic import ValidationError
 from anti_bird.adapters.dry_run_actuator import DryRunActuator
 from anti_bird.adapters.local_media_source import LocalMediaSource
 from anti_bird.adapters.stub_detector import StubDetector
-from anti_bird.config import format_validation_error, load_config
+from anti_bird.config import format_validation_error, format_yaml_error, load_config
 from anti_bird.domain import DecisionKind, Frame
 from anti_bird.pipeline import DetectionPipeline
 from anti_bird.ports import FrameSource
@@ -95,7 +95,10 @@ def replay(
     except ValidationError as exc:
         typer.echo(f"Error: Invalid configuration: {format_validation_error(exc)}", err=True)
         raise typer.Exit(code=1) from exc
-    except (OSError, ValueError, yaml.YAMLError) as exc:
+    except yaml.YAMLError as exc:
+        typer.echo(f"Error: Invalid YAML configuration: {format_yaml_error(exc)}", err=True)
+        raise typer.Exit(code=1) from exc
+    except (OSError, ValueError) as exc:
         typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(code=1) from exc
 
