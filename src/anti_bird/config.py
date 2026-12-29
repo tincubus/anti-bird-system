@@ -131,6 +131,49 @@ class SafetyVetoConfig(_StrictModel):
         return _normalize_non_empty_labels(labels, "veto_labels")
 
 
+_KERNEL_SIZE_ERROR = "blur_kernel_size must be an odd integer >= 1."
+
+
+class MotionGateConfig(_StrictModel):
+    """Protected Zone motion gating and periodic heartbeat scan configuration.
+
+    Note: confirming a motionless perched bird across periodic heartbeats requires
+    `confirmed_presence.window_seconds >= heartbeat_seconds * (min_detections - 1)`.
+    """
+
+    enabled: bool = True
+    diff_threshold: float = Field(default=20.0, gt=0.0, le=255.0, allow_inf_nan=False)
+    min_changed_ratio: float = Field(default=0.01, gt=0.0, le=1.0, allow_inf_nan=False)
+    heartbeat_seconds: float = Field(default=10.0, gt=0.0, allow_inf_nan=False)
+    blur_kernel_size: int = Field(default=5, ge=1)
+
+    @field_validator(
+        "diff_threshold",
+        "min_changed_ratio",
+        "heartbeat_seconds",
+        mode="before",
+    )
+    @classmethod
+    def _reject_bool_float_fields(cls, value: object) -> object:
+        if isinstance(value, bool):
+            raise ValueError("Must be a numeric value, not a boolean.")
+        return value
+
+    @field_validator("blur_kernel_size", mode="before")
+    @classmethod
+    def _reject_bool_kernel_size(cls, value: object) -> object:
+        if isinstance(value, bool):
+            raise ValueError(_KERNEL_SIZE_ERROR)
+        return value
+
+    @field_validator("blur_kernel_size")
+    @classmethod
+    def _validate_odd_kernel_size(cls, value: int) -> int:
+        if value % 2 == 0:
+            raise ValueError(_KERNEL_SIZE_ERROR)
+        return value
+
+
 class AppConfig(_StrictModel):
     """Top-level validated application configuration."""
 
@@ -142,6 +185,7 @@ class AppConfig(_StrictModel):
     pulse: PulseConfig
     detector: DetectorConfig = Field(default_factory=DetectorConfig)
     safety_veto: SafetyVetoConfig = Field(default_factory=SafetyVetoConfig)
+    motion_gate: MotionGateConfig = Field(default_factory=MotionGateConfig)
 
     def with_veto_disabled(self) -> AppConfig:
         """Return a copy of this configuration with Safety Veto disabled."""
