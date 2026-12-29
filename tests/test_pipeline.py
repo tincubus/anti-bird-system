@@ -1,0 +1,540 @@
+import random
+from datetime import datetime, timedelta
+
+import pytest
+
+from anti_bird.adapters.dry_run_actuator import DryRunActuator
+from anti_bird.config import (
+    ActiveWindowConfig,
+    AppConfig,
+    ConfirmedPresenceConfig,
+    DetectorConfig,
+    PointConfig,
+    ProtectedZoneConfig,
+    PulseConfig,
+)
+from anti_bird.domain import BoundingBox, DecisionKind, Detection, DeterrencePulse
+from anti_bird.pipeline import DetectionPipeline
+from tests.fakes import FakeFrameSource, ScriptedDetector, VirtualClock
+
+
+def _make_config(
+    *,
+    vertices: tuple[tuple[float, float], ...] = (
+        (0.0, 0.0),
+        (100.0, 0.0),
+        (100.0, 100.0),
+        (0.0, 100.0),
+    ),
+    min_detections: int = 3,
+    window_seconds: float = 5.0,
+    active_start: str = "06:00",
+    active_end: str = "19:00",
+    cooldown_seconds: float = 60.0,
+    max_activations_per_hour: int = 2,
+    bird_labels: tuple[str, ...] = ("bird",),
+) -> AppConfig:
+    return AppConfig(
+        protected_zone=ProtectedZoneConfig(
+            vertices=tuple(PointConfig(x=x, y=y) for x, y in vertices)
+        ),
+        confirmed_presence=ConfirmedPresenceConfig(
+            min_detections=min_detections,
+            window_seconds=window_seconds,
+        ),
+        active_window=ActiveWindowConfig.model_validate(
+            {"start": active_start, "end": active_end}
+        ),
+        cooldown_seconds=cooldown_seconds,
+        max_activations_per_hour=max_activations_per_hour,
+        pulse=PulseConfig(
+            min_on_seconds=3.0,
+            max_on_seconds=5.0,
+            min_off_seconds=3.0,
+            max_off_seconds=4.5,
+            min_segments=1,
+            max_segments=3,
+        ),
+        detector=DetectorConfig(bird_labels=bird_labels),
+    )
+
+
+def _bird_at(cx: float, cy: float, label: str = "bird", confidence: float = 0.9) -> Detection:
+    return Detection(
+        label=label,
+        confidence=confidence,
+        box=BoundingBox(x1=cx - 5.0, y1=cy - 5.0, x2=cx + 5.0, y2=cy + 5.0),
+    )
+
+
+def test_confirmed_presence_triggers_single_bounded_pulse_with_safe_lifecycle() -> None:
+    start_wall = datetime(2026, 12, 29, 10, 0, 0)
+    clock = VirtualClock(start_wall=start_wall, start_monotonic=100.0)
+    steps = [
+        (start_wall + timedelta(seconds=offset), 100.0 + offset)
+        for offset in (0.0, 2.0, 4.0)
+    ]
+    source = FakeFrameSource(clock, steps)
+    bird = _bird_at(50.0, 50.0)
+    detector = ScriptedDetector({0: (bird,), 1: (bird,), 2: (bird,)})
+    actuator = DryRunActuator()
+    config = _make_config()
+
+    summary = DetectionPipeline(
+        config=config,
+        frame_source=source,
+        detector=detector,
+        actuator=actuator,
+        clock=clock,
+        rng=random.Random(42),
+    ).run()
+
+    assert source.closed is True
+    assert summary.frames_processed == 3
+    assert summary.pulses_fired == 1
+    assert summary.decision_counts == {
+        DecisionKind.UNCONFIRMED_PRESENCE: 2,
+        DecisionKind.TRIGGERED: 1,
+    }
+    assert actuator.events == ["startup_safe_off", "fire", "shutdown_off"]
+    assert len(actuator.recorded_pulses) == 1
+    pulse = actuator.recorded_pulses[0]
+    assert 1 <= len(pulse.segments) <= 3
+    for seg in pulse.segments:
+        assert 3.0 <= seg.on_seconds <= 5.0
+        assert 3.0 <= seg.off_seconds <= 4.5
+
+
+def test_outside_zone_and_non_bird_detections_never_trigger() -> None:
+    start_wall = datetime(2026, 12, 29, 10, 0, 0)
+    clock = VirtualClock(start_wall=start_wall, start_monotonic=0.0)
+    steps = [(start_wall + timedelta(seconds=i), float(i)) for i in range(4)]
+    source = FakeFrameSource(clock, steps)
+    outside_bird = _bird_at(150.0, 50.0)
+    inside_cat = _bird_at(50.0, 50.0, label="cat")
+    inside_person = _bird_at(50.0, 50.0, label="person")
+    detector = ScriptedDetector(
+        {
+            0: (outside_bird,),
+            1: (inside_cat,),
+            2: (inside_person,),
+            3: (outside_bird, inside_cat),
+        }
+    )
+    actuator = DryRunActuator()
+
+    summary = DetectionPipeline(
+        config=_make_config(),
+        frame_source=source,
+        detector=detector,
+        actuator=actuator,
+        clock=clock,
+        rng=random.Random(1),
+    ).run()
+
+    assert summary.pulses_fired == 0
+    assert summary.decision_counts == {DecisionKind.NO_BIRD: 4}
+    assert actuator.recorded_pulses == []
+
+
+def test_protected_zone_includes_edges_vertices_and_respects_concave_notch() -> None:
+    u_shape = (
+        (0.0, 0.0),
+        (100.0, 0.0),
+        (100.0, 100.0),
+        (70.0, 100.0),
+        (70.0, 30.0),
+        (30.0, 30.0),
+        (30.0, 100.0),
+        (0.0, 100.0),
+    )
+    start_wall = datetime(2026, 12, 29, 10, 0, 0)
+    clock = VirtualClock(start_wall=start_wall, start_monotonic=0.0)
+    steps = [(start_wall + timedelta(seconds=i), float(i)) for i in range(4)]
+    source = FakeFrameSource(clock, steps)
+    detector = ScriptedDetector(
+        {
+            0: (_bird_at(50.0, 60.0),),  # inside concave notch -> outside polygon
+            1: (_bird_at(0.0, 0.0),),  # exact vertex -> inside
+            2: (_bird_at(50.0, 0.0),),  # exact top edge -> inside
+            3: (_bird_at(15.0, 80.0),),  # inside left arm -> triggers 3rd hit
+        }
+    )
+    actuator = DryRunActuator()
+
+    summary = DetectionPipeline(
+        config=_make_config(vertices=u_shape),
+        frame_source=source,
+        detector=detector,
+        actuator=actuator,
+        clock=clock,
+        rng=random.Random(7),
+    ).run()
+
+    assert summary.pulses_fired == 1
+    assert summary.decision_counts == {
+        DecisionKind.NO_BIRD: 1,
+        DecisionKind.UNCONFIRMED_PRESENCE: 2,
+        DecisionKind.TRIGGERED: 1,
+    }
+
+
+def test_brief_fly_by_expires_outside_sliding_window() -> None:
+    start_wall = datetime(2026, 12, 29, 10, 0, 0)
+    clock = VirtualClock(start_wall=start_wall, start_monotonic=0.0)
+    steps = [
+        (start_wall + timedelta(seconds=0.0), 0.0),
+        (start_wall + timedelta(seconds=1.0), 1.0),
+        (start_wall + timedelta(seconds=5.5), 5.5),  # frame 0 aged out (> 5.0s)
+        (start_wall + timedelta(seconds=6.5), 6.5),  # frame 1 aged out (> 5.0s)
+    ]
+    source = FakeFrameSource(clock, steps)
+    bird = _bird_at(50.0, 50.0)
+    detector = ScriptedDetector({0: (bird,), 1: (bird,), 2: (bird,), 3: (bird,)})
+    actuator = DryRunActuator()
+
+    summary = DetectionPipeline(
+        config=_make_config(min_detections=3, window_seconds=5.0),
+        frame_source=source,
+        detector=detector,
+        actuator=actuator,
+        clock=clock,
+    ).run()
+
+    assert summary.pulses_fired == 0
+    assert summary.decision_counts == {DecisionKind.UNCONFIRMED_PRESENCE: 4}
+
+
+def test_single_frame_flicker_does_not_reset_confirmed_presence() -> None:
+    start_wall = datetime(2026, 12, 29, 10, 0, 0)
+    clock = VirtualClock(start_wall=start_wall, start_monotonic=0.0)
+    steps = [(start_wall + timedelta(seconds=t), t) for t in (0.0, 1.5, 3.0, 5.0)]
+    source = FakeFrameSource(clock, steps)
+    bird = _bird_at(50.0, 50.0)
+    # Missing detection at frame 2 simulates single-frame detector flicker
+    detector = ScriptedDetector({0: (bird,), 1: (bird,), 2: (), 3: (bird,)})
+    actuator = DryRunActuator()
+
+    summary = DetectionPipeline(
+        config=_make_config(min_detections=3, window_seconds=5.0),
+        frame_source=source,
+        detector=detector,
+        actuator=actuator,
+        clock=clock,
+        rng=random.Random(3),
+    ).run()
+
+    assert summary.pulses_fired == 1
+    assert summary.decision_counts == {
+        DecisionKind.UNCONFIRMED_PRESENCE: 2,
+        DecisionKind.NO_BIRD: 1,
+        DecisionKind.TRIGGERED: 1,
+    }
+
+
+def test_multiple_birds_in_single_frame_count_as_one_presence_observation() -> None:
+    start_wall = datetime(2026, 12, 29, 10, 0, 0)
+    clock = VirtualClock(start_wall=start_wall, start_monotonic=0.0)
+    steps = [(start_wall, 0.0)]
+    source = FakeFrameSource(clock, steps)
+    detector = ScriptedDetector(
+        {0: (_bird_at(20.0, 20.0), _bird_at(50.0, 50.0), _bird_at(80.0, 80.0))}
+    )
+    actuator = DryRunActuator()
+
+    summary = DetectionPipeline(
+        config=_make_config(min_detections=3, window_seconds=5.0),
+        frame_source=source,
+        detector=detector,
+        actuator=actuator,
+        clock=clock,
+    ).run()
+
+    assert summary.pulses_fired == 0
+    assert summary.decision_counts == {DecisionKind.UNCONFIRMED_PRESENCE: 1}
+
+
+def test_daytime_active_window_enforces_half_open_bounds_and_clears_stale_presence() -> None:
+    # Active window is [06:00, 19:00)
+    base = datetime(2026, 12, 29, 0, 0, 0)
+    steps = [
+        (base.replace(hour=5, minute=59, second=58), 0.0),  # outside
+        (base.replace(hour=5, minute=59, second=59), 1.0),  # outside
+        (base.replace(hour=6, minute=0, second=0), 2.0),  # inside (1/3)
+        (base.replace(hour=6, minute=0, second=1), 3.0),  # inside (2/3)
+        (base.replace(hour=19, minute=0, second=0), 4.0),  # outside exact end
+    ]
+    clock = VirtualClock(start_wall=steps[0][0], start_monotonic=0.0)
+    source = FakeFrameSource(clock, steps)
+    bird = _bird_at(50.0, 50.0)
+    detector = ScriptedDetector({i: (bird,) for i in range(len(steps))})
+    actuator = DryRunActuator()
+
+    summary = DetectionPipeline(
+        config=_make_config(active_start="06:00", active_end="19:00"),
+        frame_source=source,
+        detector=detector,
+        actuator=actuator,
+        clock=clock,
+    ).run()
+
+    assert summary.pulses_fired == 0
+    assert summary.decision_counts == {
+        DecisionKind.OUTSIDE_ACTIVE_WINDOW: 3,
+        DecisionKind.UNCONFIRMED_PRESENCE: 2,
+    }
+
+
+def test_overnight_active_window_wraps_across_midnight() -> None:
+    # Active window is [22:00, 05:00)
+    day1 = datetime(2026, 12, 29, 0, 0, 0)
+    day2 = datetime(2026, 12, 30, 0, 0, 0)
+    steps = [
+        (day1.replace(hour=12, minute=0, second=0), 0.0),  # outside
+        (day1.replace(hour=23, minute=59, second=59), 1.0),  # inside (1/3)
+        (day2.replace(hour=0, minute=0, second=0), 2.0),  # inside (2/3)
+        (day2.replace(hour=0, minute=0, second=1), 3.0),  # inside (3/3 -> trigger)
+        (day2.replace(hour=5, minute=0, second=0), 4.0),  # outside exact end
+    ]
+    clock = VirtualClock(start_wall=steps[0][0], start_monotonic=0.0)
+    source = FakeFrameSource(clock, steps)
+    bird = _bird_at(50.0, 50.0)
+    detector = ScriptedDetector({i: (bird,) for i in range(len(steps))})
+    actuator = DryRunActuator()
+
+    summary = DetectionPipeline(
+        config=_make_config(active_start="22:00", active_end="05:00"),
+        frame_source=source,
+        detector=detector,
+        actuator=actuator,
+        clock=clock,
+        rng=random.Random(11),
+    ).run()
+
+    assert summary.pulses_fired == 1
+    assert summary.decision_counts == {
+        DecisionKind.OUTSIDE_ACTIVE_WINDOW: 2,
+        DecisionKind.UNCONFIRMED_PRESENCE: 2,
+        DecisionKind.TRIGGERED: 1,
+    }
+
+
+def test_full_day_active_window_matches_all_times() -> None:
+    day = datetime(2026, 12, 29, 0, 0, 0)
+    steps = [
+        (day.replace(hour=0, minute=0, second=0), 0.0),
+        (day.replace(hour=0, minute=0, second=1), 1.0),
+        (day.replace(hour=0, minute=0, second=2), 2.0),
+    ]
+    clock = VirtualClock(start_wall=steps[0][0], start_monotonic=0.0)
+    source = FakeFrameSource(clock, steps)
+    bird = _bird_at(50.0, 50.0)
+    detector = ScriptedDetector({i: (bird,) for i in range(3)})
+    actuator = DryRunActuator()
+
+    summary = DetectionPipeline(
+        config=_make_config(active_start="00:00", active_end="00:00"),
+        frame_source=source,
+        detector=detector,
+        actuator=actuator,
+        clock=clock,
+        rng=random.Random(5),
+    ).run()
+
+    assert summary.pulses_fired == 1
+
+
+def test_cooldown_uses_monotonic_clock_and_consumes_pre_trigger_window() -> None:
+    # Even with a short cooldown (2s) inside a 5s presence window, pre-trigger
+    # hits must be cleared on trigger so a single post-cooldown frame does not re-fire.
+    base = datetime(2026, 12, 29, 10, 0, 0)
+    steps = [
+        (base, 0.0),  # 1/3
+        (base, 0.5),  # 2/3
+        (base, 1.0),  # 3/3 -> TRIGGER #1
+        # Wall clock jumps forward +2 hours, monotonic only +1.5s (< 2.0s cooldown)
+        (base + timedelta(hours=2), 2.5),  # 1/3 post-trigger
+        (base + timedelta(hours=2), 2.6),  # 2/3 post-trigger
+        (base + timedelta(hours=2), 2.7),  # 3/3 -> COOLDOWN_ACTIVE
+        # Now cooldown expires at mono=3.0, but pre-trigger hits were consumed
+        (base + timedelta(hours=2), 3.1),  # 4th post-trigger -> TRIGGER #2
+    ]
+    clock = VirtualClock(start_wall=base, start_monotonic=0.0)
+    source = FakeFrameSource(clock, steps)
+    bird = _bird_at(50.0, 50.0)
+    detector = ScriptedDetector({i: (bird,) for i in range(len(steps))})
+    actuator = DryRunActuator()
+
+    summary = DetectionPipeline(
+        config=_make_config(
+            min_detections=3,
+            window_seconds=5.0,
+            cooldown_seconds=2.0,
+            max_activations_per_hour=5,
+        ),
+        frame_source=source,
+        detector=detector,
+        actuator=actuator,
+        clock=clock,
+        rng=random.Random(19),
+    ).run()
+
+    assert summary.pulses_fired == 2
+    assert summary.decision_counts == {
+        DecisionKind.UNCONFIRMED_PRESENCE: 4,
+        DecisionKind.COOLDOWN_ACTIVE: 1,
+        DecisionKind.TRIGGERED: 2,
+    }
+
+
+def test_single_frame_after_short_cooldown_does_not_retrigger() -> None:
+    base = datetime(2026, 12, 29, 10, 0, 0)
+    steps = [
+        (base, 0.0),  # 1/3
+        (base, 0.5),  # 2/3
+        (base, 1.0),  # 3/3 -> TRIGGER #1 (consumes window)
+        (base + timedelta(seconds=3), 4.0),  # cooldown expired, but only 1/3 fresh hits
+    ]
+    clock = VirtualClock(start_wall=base, start_monotonic=0.0)
+    source = FakeFrameSource(clock, steps)
+    bird = _bird_at(50.0, 50.0)
+    detector = ScriptedDetector({i: (bird,) for i in range(len(steps))})
+    actuator = DryRunActuator()
+
+    summary = DetectionPipeline(
+        config=_make_config(
+            min_detections=3,
+            window_seconds=5.0,
+            cooldown_seconds=2.0,
+            max_activations_per_hour=5,
+        ),
+        frame_source=source,
+        detector=detector,
+        actuator=actuator,
+        clock=clock,
+        rng=random.Random(21),
+    ).run()
+
+    assert summary.pulses_fired == 1
+    assert summary.decision_counts == {
+        DecisionKind.UNCONFIRMED_PRESENCE: 3,
+        DecisionKind.TRIGGERED: 1,
+    }
+
+
+def test_rolling_hourly_cap_uses_monotonic_clock_and_expires_after_3600s() -> None:
+    # Keep wall clock fixed inside Active Window while advancing monotonic clock past 3600s.
+    base = datetime(2026, 12, 29, 10, 0, 0)
+    steps = [
+        # Trigger #1 at mono=1.0
+        (base, 0.0),
+        (base, 1.0),
+        # Trigger #2 at mono=101.0 (past 60s cooldown)
+        (base, 100.0),
+        (base, 101.0),
+        # Blocked by hourly cap (cap=2) at mono=3599.0 and 3600.0 (3599s after Trigger #1)
+        (base, 3598.0),
+        (base, 3599.0),
+        (base, 3600.0),
+        # Trigger #1 expires at mono=3601.0 (3601.0 - 1.0 == 3600.0), allowing Trigger #3
+        (base, 3601.0),
+    ]
+    clock = VirtualClock(start_wall=base, start_monotonic=0.0)
+    source = FakeFrameSource(clock, steps)
+    bird = _bird_at(50.0, 50.0)
+    detector = ScriptedDetector({i: (bird,) for i in range(len(steps))})
+    actuator = DryRunActuator()
+
+    summary = DetectionPipeline(
+        config=_make_config(
+            min_detections=2,
+            window_seconds=5.0,
+            cooldown_seconds=60.0,
+            max_activations_per_hour=2,
+        ),
+        frame_source=source,
+        detector=detector,
+        actuator=actuator,
+        clock=clock,
+        rng=random.Random(13),
+    ).run()
+
+    assert summary.pulses_fired == 3
+    assert summary.decision_counts == {
+        DecisionKind.UNCONFIRMED_PRESENCE: 3,
+        DecisionKind.HOURLY_CAP_REACHED: 2,
+        DecisionKind.TRIGGERED: 3,
+    }
+
+
+def test_pulse_generation_is_deterministic_for_same_seed() -> None:
+    def _run_once() -> list[DeterrencePulse]:
+        base = datetime(2026, 12, 29, 10, 0, 0)
+        steps = [(base + timedelta(seconds=float(i)), float(i)) for i in range(3)]
+        clock = VirtualClock(start_wall=base, start_monotonic=0.0)
+        source = FakeFrameSource(clock, steps)
+        bird = _bird_at(50.0, 50.0)
+        detector = ScriptedDetector({0: (bird,), 1: (bird,), 2: (bird,)})
+        actuator = DryRunActuator()
+        DetectionPipeline(
+            config=_make_config(),
+            frame_source=source,
+            detector=detector,
+            actuator=actuator,
+            clock=clock,
+            rng=random.Random(99),
+        ).run()
+        return actuator.recorded_pulses
+
+    first = _run_once()
+    second = _run_once()
+    assert first == second
+    assert len(first) == 1
+
+
+class _FailingFireActuator(DryRunActuator):
+    def fire(self, pulse: DeterrencePulse) -> None:
+        super().fire(pulse)
+        raise RuntimeError("Actuator fire failure")
+
+
+@pytest.mark.parametrize("failure_mode", ["source", "detector", "actuator_fire", "source_close"])
+def test_pipeline_always_calls_shutdown_off_and_closes_source_on_errors(
+    failure_mode: str,
+) -> None:
+    base = datetime(2026, 12, 29, 10, 0, 0)
+    steps = [(base + timedelta(seconds=float(i)), float(i)) for i in range(3)]
+    clock = VirtualClock(start_wall=base, start_monotonic=0.0)
+    bird = _bird_at(50.0, 50.0)
+
+    source = FakeFrameSource(
+        clock,
+        steps,
+        fail_on_step=1 if failure_mode == "source" else None,
+        fail_on_close=failure_mode == "source_close",
+    )
+    detector = ScriptedDetector(
+        {0: (bird,), 1: (bird,), 2: (bird,)},
+        fail_on_seq=1 if failure_mode == "detector" else None,
+    )
+    actuator: DryRunActuator = (
+        _FailingFireActuator() if failure_mode == "actuator_fire" else DryRunActuator()
+    )
+
+    with pytest.raises(RuntimeError):
+        DetectionPipeline(
+            config=_make_config(),
+            frame_source=source,
+            detector=detector,
+            actuator=actuator,
+            clock=clock,
+            rng=random.Random(1),
+        ).run()
+
+    assert source.closed is True
+    assert actuator.startup_calls == 1
+    assert actuator.shutdown_calls == 1
+    assert actuator.events[0] == "startup_safe_off"
+    assert actuator.events[-1] == "shutdown_off"
+
+

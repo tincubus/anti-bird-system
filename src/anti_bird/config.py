@@ -1,0 +1,131 @@
+"""Validated YAML configuration loader for the anti-bird system."""
+
+from __future__ import annotations
+
+import re
+from datetime import datetime, time
+from pathlib import Path
+
+import yaml
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from anti_bird.domain import Point, Polygon
+
+_HH_MM_PATTERN = re.compile(r"^\d{2}:\d{2}$")
+
+
+class _StrictModel(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+
+class PointConfig(_StrictModel):
+    """Vertex coordinate in YAML configuration."""
+
+    x: float
+    y: float
+
+    def to_point(self) -> Point:
+        return Point(x=self.x, y=self.y)
+
+
+class ProtectedZoneConfig(_StrictModel):
+    """Protected Zone polygon configuration."""
+
+    vertices: tuple[PointConfig, ...] = Field(min_length=3)
+
+    def to_polygon(self) -> Polygon:
+        return Polygon(vertices=tuple(vertex.to_point() for vertex in self.vertices))
+
+
+class ConfirmedPresenceConfig(_StrictModel):
+    """Sliding-window Confirmed Presence thresholds."""
+
+    min_detections: int = Field(ge=1)
+    window_seconds: float = Field(gt=0.0)
+
+
+class ActiveWindowConfig(_StrictModel):
+    """Local wall-clock Active Window with [start, end) semantics."""
+
+    start: time
+    end: time
+
+    @field_validator("start", "end", mode="before")
+    @classmethod
+    def _parse_hh_mm(cls, value: object) -> time:
+        if not isinstance(value, str):
+            raise ValueError(
+                'Active Window times must be quoted "HH:MM" strings '
+                "(unquoted values may be parsed as integers by YAML)."
+            )
+        if not _HH_MM_PATTERN.match(value):
+            raise ValueError(f'Active Window time must use "HH:MM" format, got {value!r}.')
+        hour_str, minute_str = value.split(":")
+        hour = int(hour_str)
+        minute = int(minute_str)
+        if not (0 <= hour <= 23 and 0 <= minute <= 59):
+            raise ValueError(f'Active Window time out of range: {value!r}.')
+        return time(hour=hour, minute=minute)
+
+    def contains(self, moment: datetime) -> bool:
+        current = moment.time()
+        if self.start == self.end:
+            return True
+        if self.start < self.end:
+            return self.start <= current < self.end
+        return current >= self.start or current < self.end
+
+
+class PulseConfig(_StrictModel):
+    """Relay-safe Deterrence Pulse duration and segment bounds (ADR-0002)."""
+
+    min_on_seconds: float = Field(ge=3.0)
+    max_on_seconds: float = Field(ge=3.0)
+    min_off_seconds: float = Field(ge=3.0)
+    max_off_seconds: float = Field(ge=3.0)
+    min_segments: int = Field(ge=1)
+    max_segments: int = Field(ge=1)
+
+    @model_validator(mode="after")
+    def _check_bounds(self) -> PulseConfig:
+        if self.max_on_seconds < self.min_on_seconds:
+            raise ValueError("max_on_seconds must be >= min_on_seconds.")
+        if self.max_off_seconds < self.min_off_seconds:
+            raise ValueError("max_off_seconds must be >= min_off_seconds.")
+        if self.max_segments < self.min_segments:
+            raise ValueError("max_segments must be >= min_segments.")
+        return self
+
+
+class DetectorConfig(_StrictModel):
+    """Detector class label configuration."""
+
+    bird_labels: tuple[str, ...] = Field(default=("bird",), min_length=1)
+
+    @field_validator("bird_labels")
+    @classmethod
+    def _non_empty_labels(cls, labels: tuple[str, ...]) -> tuple[str, ...]:
+        if any(not label.strip() for label in labels):
+            raise ValueError("bird_labels must not contain blank strings.")
+        return labels
+
+
+class AppConfig(_StrictModel):
+    """Top-level validated application configuration."""
+
+    protected_zone: ProtectedZoneConfig
+    confirmed_presence: ConfirmedPresenceConfig
+    active_window: ActiveWindowConfig
+    cooldown_seconds: float = Field(ge=0.0)
+    max_activations_per_hour: int = Field(ge=1)
+    pulse: PulseConfig
+    detector: DetectorConfig = Field(default_factory=DetectorConfig)
+
+
+def load_config(path: Path) -> AppConfig:
+    """Load and validate non-secret YAML configuration from disk."""
+    raw_text = path.read_text(encoding="utf-8")
+    parsed = yaml.safe_load(raw_text)
+    if not isinstance(parsed, dict):
+        raise ValueError(f"Configuration file {path} must contain a YAML mapping at the root.")
+    return AppConfig.model_validate(parsed)
