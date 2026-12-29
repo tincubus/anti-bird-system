@@ -293,10 +293,12 @@ def test_cli_test_deterrent_redacts_secret_in_yaml_error(tmp_path: Path) -> None
     assert secret not in result.output
 
 
-def test_cli_test_deterrent_handles_sigterm_gracefully(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("sig", ["SIGINT", "SIGTERM"])
+def test_cli_test_deterrent_handles_signals_gracefully(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sig: str
 ) -> None:
-    secret = "sigterm-secret-777"
+    signum = getattr(signal, sig)
+    secret = "sig-secret-777"
     monkeypatch.setenv("TAPO_USERNAME", "user@example.com")
     monkeypatch.setenv("TAPO_PASSWORD", secret)
     config_file = _write_config(tmp_path, "actuator:\n  tapo_host: 192.168.1.55\n")
@@ -304,10 +306,10 @@ def test_cli_test_deterrent_handles_sigterm_gracefully(
 
     now = 0.0
 
-    async def _sigterm_sleep(seconds: float) -> None:
+    async def _signal_sleep(seconds: float) -> None:
         nonlocal now
         if "turn_on" in device.events:
-            signal.raise_signal(signal.SIGTERM)
+            signal.raise_signal(signum)
             await asyncio.Event().wait()
         now += seconds
 
@@ -321,7 +323,7 @@ def test_cli_test_deterrent_handles_sigterm_gracefully(
             credentials=credentials,
             config=config.actuator,
             device_factory=_return_device,
-            sleep=_sigterm_sleep,
+            sleep=_signal_sleep,
             clock=lambda: now,
         )
 
@@ -329,7 +331,60 @@ def test_cli_test_deterrent_handles_sigterm_gracefully(
 
     result = CliRunner().invoke(app, ["test-deterrent", "--config", str(config_file)])
 
-    assert result.exit_code == 128 + signal.SIGTERM
-    assert "sigterm" in result.output.lower()
+    assert result.exit_code == 128 + signum
+    assert sig.lower() in result.output.lower()
+    assert secret not in result.output
+    assert device.events == ["turn_off", "turn_on", "turn_off", "turn_off", "disconnect"]
+
+
+def test_cli_test_deterrent_reports_timeout_with_unconfirmed_off_without_leaking_secrets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    secret = "timeout-secret-888"
+    monkeypatch.setenv("TAPO_USERNAME", "user@example.com")
+    monkeypatch.setenv("TAPO_PASSWORD", secret)
+    config_file = _write_config(
+        tmp_path,
+        "actuator:\n  tapo_host: 192.168.1.55\n  min_segment_seconds: 3.0\n"
+        "  hard_max_on_seconds: 3.0\n",
+    )
+
+    class _FailOffAfterStartupDevice(_FakeKasaDevice):
+        async def turn_off(self) -> dict[str, object]:
+            self.events.append("turn_off")
+            if "turn_on" in self.events:
+                raise KasaException(f"relay stuck {secret}")
+            return {}
+
+    device = _FailOffAfterStartupDevice()
+    now = 0.0
+
+    async def _hang_on_dwell(seconds: float) -> None:
+        nonlocal now
+        if "turn_on" in device.events:
+            await asyncio.Event().wait()
+        now += seconds
+
+    async def _return_device(_host: str, _creds: TapoCredentials) -> TapoDeviceProtocol:
+        return device
+
+    def _builder(config: AppConfig, credentials: TapoCredentials) -> DeterrentActuator:
+        assert config.actuator.tapo_host is not None
+        return TapoDeterrentActuator(
+            host=config.actuator.tapo_host,
+            credentials=credentials,
+            config=config.actuator,
+            device_factory=_return_device,
+            sleep=_hang_on_dwell,
+            clock=lambda: now,
+        )
+
+    monkeypatch.setattr("anti_bird.cli._build_tapo_actuator", _builder)
+
+    result = CliRunner().invoke(app, ["test-deterrent", "--config", str(config_file)])
+
+    assert result.exit_code == 1
+    assert "forced OFF" not in result.output
+    assert "could not confirm OFF" in result.output
     assert secret not in result.output
     assert device.events == ["turn_off", "turn_on", "turn_off", "turn_off", "disconnect"]

@@ -78,21 +78,55 @@ def test_load_tapo_credentials_raises_when_missing_or_blank_without_leaking_valu
     assert present_secret not in str(missing_user.value)
 
 
-def test_load_tapo_credentials_loads_default_os_environ_and_dotenv(
+def test_load_tapo_credentials_discovers_cwd_dotenv_without_mutating_os_environ(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.delenv("TAPO_USERNAME", raising=False)
     monkeypatch.delenv("TAPO_PASSWORD", raising=False)
     env_file = tmp_path / ".env"
     env_file.write_text(
-        "TAPO_USERNAME=dotenv-user\nTAPO_PASSWORD=dotenv-pass\n",
+        "TAPO_USERNAME=cwd-user\nTAPO_PASSWORD=cwd-pass\n",
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+
+    creds = load_tapo_credentials()
+
+    assert creds.username == "cwd-user"
+    assert creds.password == "cwd-pass"
+    assert "TAPO_USERNAME" not in os.environ
+    assert "TAPO_PASSWORD" not in os.environ
+
+
+def test_load_tapo_credentials_preserves_literal_dollar_braces_in_password(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOME", "/should-not-interpolate")
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "TAPO_USERNAME=literal-user\nTAPO_PASSWORD='pw-${HOME}-end'\n",
         encoding="utf-8",
     )
 
-    creds = load_tapo_credentials(env_file=env_file)
+    creds = load_tapo_credentials(env_file=env_file, environ={})
 
-    assert creds.username == "dotenv-user"
-    assert creds.password == "dotenv-pass"
+    assert creds.password == "pw-${HOME}-end"
+
+
+def test_load_tapo_credentials_expands_tilde_in_env_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    env_file = tmp_path / "tapo.env"
+    env_file.write_text(
+        "TAPO_USERNAME=tilde-user\nTAPO_PASSWORD=tilde-pass\n",
+        encoding="utf-8",
+    )
+
+    creds = load_tapo_credentials(env_file=Path("~/tapo.env"), environ={})
+
+    assert creds.username == "tilde-user"
+    assert creds.password == "tilde-pass"
 
 
 def test_load_tapo_credentials_raises_for_explicit_missing_env_file(tmp_path: Path) -> None:

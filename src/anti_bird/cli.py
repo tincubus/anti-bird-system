@@ -90,6 +90,21 @@ class _ClockSyncedFrameSource:
         self._source.close()
 
 
+def _load_app_config(config_path: Path) -> AppConfig:
+    """Load validated YAML config and report secret-redacted errors on exit."""
+    try:
+        return load_config(config_path)
+    except ValidationError as exc:
+        typer.echo(f"Error: Invalid configuration: {format_validation_error(exc)}", err=True)
+        raise typer.Exit(code=1) from exc
+    except yaml.YAMLError as exc:
+        typer.echo(f"Error: {format_yaml_error(exc)}", err=True)
+        raise typer.Exit(code=1) from exc
+    except (OSError, ValueError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+
 @app.command()
 def replay(
     path: Path = typer.Argument(  # noqa: B008
@@ -115,8 +130,8 @@ def replay(
     ),
 ) -> None:
     """Replay local media through the core policy pipeline in dry-run mode."""
+    app_config = _load_app_config(config)
     try:
-        app_config = load_config(config)
         veto_overridden = no_veto and app_config.safety_veto.enabled
         if veto_overridden:
             app_config = app_config.with_veto_disabled()
@@ -127,12 +142,6 @@ def replay(
             clock=clock,
             frame_interval_seconds=frame_interval,
         )
-    except ValidationError as exc:
-        typer.echo(f"Error: Invalid configuration: {format_validation_error(exc)}", err=True)
-        raise typer.Exit(code=1) from exc
-    except yaml.YAMLError as exc:
-        typer.echo(f"Error: {format_yaml_error(exc)}", err=True)
-        raise typer.Exit(code=1) from exc
     except (OSError, ValueError) as exc:
         typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(code=1) from exc
@@ -186,21 +195,14 @@ def test_deterrent(
     on_seconds: float | None = typer.Option(
         None,
         "--on-seconds",
-        help="Override ON segment duration in seconds (bounded to relay-safe and hard max-ON).",
+        help=(
+            "Override ON segment duration in seconds "
+            "(validated against relay-safe minimum and hard max-ON)."
+        ),
     ),
 ) -> None:
     """Fire a single bounded Deterrence Pulse on the configured Tapo smart plug."""
-    try:
-        app_config = load_config(config)
-    except ValidationError as exc:
-        typer.echo(f"Error: Invalid configuration: {format_validation_error(exc)}", err=True)
-        raise typer.Exit(code=1) from exc
-    except yaml.YAMLError as exc:
-        typer.echo(f"Error: {format_yaml_error(exc)}", err=True)
-        raise typer.Exit(code=1) from exc
-    except (OSError, ValueError) as exc:
-        typer.echo(f"Error: {exc}", err=True)
-        raise typer.Exit(code=1) from exc
+    app_config = _load_app_config(config)
 
     host = app_config.actuator.tapo_host
     if host is None:

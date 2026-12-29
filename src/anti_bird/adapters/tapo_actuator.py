@@ -22,6 +22,7 @@ SleepFn = Callable[[float], Awaitable[None]]
 ClockFn = Callable[[], float]
 
 _ABSOLUTE_MIN_SEGMENT_SECONDS = 3.0
+DEFAULT_SHUTDOWN_TIMEOUT_SECONDS = 10.0
 
 
 class ActuatorError(RuntimeError):
@@ -41,12 +42,18 @@ class ActuatorTimeoutError(ActuatorError):
 
 
 class SignalInterruptedError(KeyboardInterrupt):
-    """Raised when SIGINT or SIGTERM interrupts a running Tapo operation after safe OFF."""
+    """Raised when SIGINT or SIGTERM interrupts a running Tapo operation."""
 
-    def __init__(self, signum: int) -> None:
+    def __init__(self, signum: int, *, off_confirmed: bool) -> None:
         self.signum = signum
+        self.off_confirmed = off_confirmed
         sig_name = signal.Signals(signum).name
-        super().__init__(f"Interrupted by {sig_name}; Deterrent turned OFF.")
+        status = (
+            "Deterrent turned OFF."
+            if off_confirmed
+            else "OFF command failed — could not confirm OFF."
+        )
+        super().__init__(f"Interrupted by {sig_name}; {status}")
 
 
 class TapoDeviceProtocol(Protocol):
@@ -83,11 +90,56 @@ def _translate_device_error(host: str, exc: BaseException, *, action: str) -> Ac
     )
 
 
+def _format_timeout_message(host: str, max_on_seconds: float, *, off_confirmed: bool) -> str:
+    outcome = "forced OFF." if off_confirmed else "OFF command failed — could not confirm OFF."
+    return (
+        f"Tapo Deterrence Pulse exceeded hard max-ON timeout "
+        f"({max_on_seconds}s) for {host}; {outcome}"
+    )
+
+
+async def _await_shielded(
+    coro: Coroutine[Any, Any, Any],
+    *,
+    timeout: float | None = None,
+) -> Any:
+    """Run `coro` to completion even if the caller task is cancelled multiple times."""
+    task = asyncio.create_task(coro)
+    cancelled = False
+    deadline = None if timeout is None else time.monotonic() + timeout
+    while not task.done():
+        try:
+            if deadline is None:
+                await asyncio.shield(task)
+            else:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await task
+                    raise TimeoutError("Timed out awaiting shielded operation.")
+                await asyncio.wait_for(asyncio.shield(task), timeout=remaining)
+        except asyncio.CancelledError:
+            cancelled = True
+
+    if task.cancelled():
+        raise asyncio.CancelledError
+    exc = task.exception()
+    if exc is not None:
+        raise exc
+    result = task.result()
+    if cancelled:
+        raise asyncio.CancelledError
+    return result
+
+
 def enforce_relay_safe_pulse(
     pulse: DeterrencePulse,
     config: ActuatorConfig,
 ) -> tuple[PulseSegment, ...]:
     """Clamp Deterrence Pulse segments to relay-safe minimum and hard max-ON bounds."""
+    if not pulse.segments:
+        raise ValueError("DeterrencePulse must contain at least one PulseSegment.")
     if not (
         math.isfinite(config.min_segment_seconds) and math.isfinite(config.hard_max_on_seconds)
     ):
@@ -107,6 +159,15 @@ def enforce_relay_safe_pulse(
     return tuple(clamped)
 
 
+async def _disconnect_shielded(
+    device: TapoDeviceProtocol,
+    *,
+    timeout: float | None = None,
+) -> None:
+    with contextlib.suppress(AuthenticationError, KasaException, OSError, TimeoutError):
+        await _await_shielded(device.disconnect(), timeout=timeout)
+
+
 async def connect_tapo_device(host: str, credentials: TapoCredentials) -> TapoDeviceProtocol:
     """Discover and initialize a single local-LAN Tapo smart plug via python-kasa."""
     kasa_creds = Credentials(username=credentials.username, password=credentials.password)
@@ -123,9 +184,11 @@ async def connect_tapo_device(host: str, credentials: TapoCredentials) -> TapoDe
     try:
         await device.update()
     except (AuthenticationError, KasaException, OSError) as exc:
-        with contextlib.suppress(KasaException, OSError):
-            await device.disconnect()
+        await _disconnect_shielded(device)
         raise _translate_device_error(host, exc, action="initialization") from None
+    except BaseException:
+        await _disconnect_shielded(device)
+        raise
 
     return device
 
@@ -142,34 +205,80 @@ class AsyncTapoActuator:
         device_factory: TapoDeviceFactory = connect_tapo_device,
         sleep: SleepFn = asyncio.sleep,
         clock: ClockFn = time.monotonic,
+        shutdown_timeout_seconds: float = DEFAULT_SHUTDOWN_TIMEOUT_SECONDS,
     ) -> None:
+        if not math.isfinite(shutdown_timeout_seconds) or shutdown_timeout_seconds <= 0.0:
+            raise ValueError("shutdown_timeout_seconds must be a finite positive number.")
         self._host = host
         self._credentials = credentials
         self._config = config
         self._device_factory = device_factory
         self._sleep = sleep
         self._clock = clock
+        self._shutdown_timeout_seconds = shutdown_timeout_seconds
         self._device: TapoDeviceProtocol | None = None
         self._last_off_monotonic: float | None = None
+        self._last_off_confirmed: bool = False
+
+    @property
+    def last_off_confirmed(self) -> bool:
+        """Whether the most recent relay state transition confirmed the plug is OFF."""
+        return self._last_off_confirmed
 
     async def _ensure_device(self) -> TapoDeviceProtocol:
         if self._device is None:
             self._device = await self._device_factory(self._host, self._credentials)
         return self._device
 
-    async def _turn_off_shielded(self, device: TapoDeviceProtocol) -> None:
+    async def _turn_off_shielded(
+        self,
+        device: TapoDeviceProtocol,
+        *,
+        timeout: float | None = None,
+    ) -> None:
         task = asyncio.create_task(device.turn_off())
-        try:
-            await asyncio.shield(task)
-        except asyncio.CancelledError:
-            with contextlib.suppress(Exception):
-                await task
-            raise
-        self._last_off_monotonic = self._clock()
+        cancelled = False
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while not task.done():
+            try:
+                if deadline is None:
+                    await asyncio.shield(task)
+                else:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0.0:
+                        task.cancel()
+                        with contextlib.suppress(asyncio.CancelledError, Exception):
+                            await task
+                        self._last_off_confirmed = False
+                        raise TimeoutError("Timed out turning plug OFF.")
+                    await asyncio.wait_for(asyncio.shield(task), timeout=remaining)
+            except asyncio.CancelledError:
+                cancelled = True
 
-    async def _safe_turn_off_best_effort(self, device: TapoDeviceProtocol) -> None:
-        with contextlib.suppress(AuthenticationError, KasaException, OSError):
-            await self._turn_off_shielded(device)
+        if task.cancelled():
+            self._last_off_confirmed = False
+            raise asyncio.CancelledError
+        exc = task.exception()
+        if exc is not None:
+            self._last_off_confirmed = False
+            raise exc
+        self._last_off_monotonic = self._clock()
+        self._last_off_confirmed = True
+        if cancelled:
+            raise asyncio.CancelledError
+
+    async def _safe_turn_off_best_effort(
+        self,
+        device: TapoDeviceProtocol,
+        *,
+        timeout: float | None = None,
+    ) -> bool:
+        try:
+            await self._turn_off_shielded(device, timeout=timeout)
+        except (AuthenticationError, KasaException, OSError, TimeoutError):
+            self._last_off_confirmed = False
+            return False
+        return True
 
     async def startup_safe_off(self) -> None:
         """Connect if needed and immediately force the smart plug OFF."""
@@ -191,26 +300,44 @@ class AsyncTapoActuator:
         """Execute a relay-safe Deterrence Pulse with hard max-ON timeout and guaranteed OFF."""
         safe_segments = enforce_relay_safe_pulse(pulse, self._config)
         min_seg = max(_ABSOLUTE_MIN_SEGMENT_SECONDS, self._config.min_segment_seconds)
+        max_on = self._config.hard_max_on_seconds
         device = await self._ensure_device()
 
         await self._wait_off_cooldown(min_seg)
         for segment in safe_segments:
             off_attempted = False
             try:
+                on_start = self._clock()
+                self._last_off_confirmed = False
                 try:
-                    await device.turn_on()
+                    await asyncio.wait_for(device.turn_on(), timeout=max_on)
+                except TimeoutError:
+                    off_attempted = True
+                    off_confirmed = await self._safe_turn_off_best_effort(device)
+                    raise ActuatorTimeoutError(
+                        _format_timeout_message(self._host, max_on, off_confirmed=off_confirmed)
+                    ) from None
                 except (AuthenticationError, KasaException, OSError) as exc:
                     raise _translate_device_error(self._host, exc, action="turn_on") from None
 
-                try:
-                    await asyncio.wait_for(
-                        self._sleep(segment.on_seconds),
-                        timeout=self._config.hard_max_on_seconds,
-                    )
-                except TimeoutError:
+                elapsed_on = max(0.0, self._clock() - on_start)
+                remaining_hard = max_on - elapsed_on
+                if remaining_hard <= 0.0:
+                    off_attempted = True
+                    off_confirmed = await self._safe_turn_off_best_effort(device)
                     raise ActuatorTimeoutError(
-                        f"Tapo Deterrence Pulse exceeded hard max-ON timeout "
-                        f"({self._config.hard_max_on_seconds}s) for {self._host}; forced OFF."
+                        _format_timeout_message(self._host, max_on, off_confirmed=off_confirmed)
+                    ) from None
+
+                dwell = min(segment.on_seconds, remaining_hard)
+                watchdog_timeout = remaining_hard + min(0.05, remaining_hard * 0.25)
+                try:
+                    await asyncio.wait_for(self._sleep(dwell), timeout=watchdog_timeout)
+                except TimeoutError:
+                    off_attempted = True
+                    off_confirmed = await self._safe_turn_off_best_effort(device)
+                    raise ActuatorTimeoutError(
+                        _format_timeout_message(self._host, max_on, off_confirmed=off_confirmed)
                     ) from None
 
                 off_attempted = True
@@ -231,10 +358,9 @@ class AsyncTapoActuator:
             return
         self._device = None
         try:
-            await self._safe_turn_off_best_effort(device)
+            await self._safe_turn_off_best_effort(device, timeout=self._shutdown_timeout_seconds)
         finally:
-            with contextlib.suppress(AuthenticationError, KasaException, OSError):
-                await device.disconnect()
+            await _disconnect_shielded(device, timeout=self._shutdown_timeout_seconds)
 
 
 class TapoDeterrentActuator:
@@ -249,6 +375,7 @@ class TapoDeterrentActuator:
         device_factory: TapoDeviceFactory = connect_tapo_device,
         sleep: SleepFn = asyncio.sleep,
         clock: ClockFn = time.monotonic,
+        shutdown_timeout_seconds: float = DEFAULT_SHUTDOWN_TIMEOUT_SECONDS,
     ) -> None:
         self._async = AsyncTapoActuator(
             host=host,
@@ -257,6 +384,7 @@ class TapoDeterrentActuator:
             device_factory=device_factory,
             sleep=sleep,
             clock=clock,
+            shutdown_timeout_seconds=shutdown_timeout_seconds,
         )
         self._loop: asyncio.AbstractEventLoop | None = None
 
@@ -274,30 +402,47 @@ class TapoDeterrentActuator:
         loop = self._get_loop()
         task = loop.create_task(coro)
         received_signal: int | None = None
+        cancel_requested = False
         is_main = threading.current_thread() is threading.main_thread()
+        registered_loop_signals: list[signal.Signals] = []
         previous_handlers: dict[signal.Signals, Any] = {}
 
-        def _handle_signal(signum: int, _frame: FrameType | None) -> None:
-            nonlocal received_signal
+        def _handle_signal(signum: int) -> None:
+            nonlocal received_signal, cancel_requested
             if received_signal is None:
                 received_signal = signum
-            if not task.done():
-                loop.call_soon_threadsafe(task.cancel)
+            if allow_signal_cancel and not cancel_requested and not task.done():
+                cancel_requested = True
+                task.cancel()
 
-        if is_main:
-            for sig in (signal.SIGINT, signal.SIGTERM):
-                previous_handlers[sig] = signal.getsignal(sig)
-                handler: Any = _handle_signal if allow_signal_cancel else signal.SIG_IGN
-                signal.signal(sig, handler)
+        def _fallback_handler(signum: int, _frame: FrameType | None) -> None:
+            loop.call_soon_threadsafe(_handle_signal, signum)
 
         try:
+            if is_main:
+                for sig in (signal.SIGINT, signal.SIGTERM):
+                    try:
+                        loop.add_signal_handler(sig, _handle_signal, sig)
+                        registered_loop_signals.append(sig)
+                    except NotImplementedError:
+                        prev = signal.getsignal(sig)
+                        if prev is not None:
+                            previous_handlers[sig] = prev
+                        handler: Any = _fallback_handler if allow_signal_cancel else signal.SIG_IGN
+                        signal.signal(sig, handler)
+
             loop.run_until_complete(task)
         except asyncio.CancelledError:
             if received_signal is not None:
-                raise SignalInterruptedError(received_signal) from None
+                raise SignalInterruptedError(
+                    received_signal,
+                    off_confirmed=self._async.last_off_confirmed,
+                ) from None
             raise
         finally:
             if is_main:
+                for sig in registered_loop_signals:
+                    loop.remove_signal_handler(sig)
                 for sig, prev in previous_handlers.items():
                     signal.signal(sig, prev)
 
