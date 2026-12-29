@@ -13,16 +13,21 @@ from pydantic import ValidationError
 from anti_bird.adapters.dry_run_actuator import DryRunActuator
 from anti_bird.adapters.local_media_source import LocalMediaSource
 from anti_bird.adapters.stub_detector import StubDetector
-from anti_bird.config import format_validation_error, format_yaml_error, load_config
+from anti_bird.config import AppConfig, format_validation_error, format_yaml_error, load_config
 from anti_bird.domain import DecisionKind, Frame
 from anti_bird.pipeline import DetectionPipeline
-from anti_bird.ports import FrameSource
+from anti_bird.ports import FrameSource, ObjectDetector
 
 app = typer.Typer(
     name="anti-bird",
     help="Local, privacy-first anti-bird detection and deterrent system.",
     no_args_is_help=True,
 )
+
+
+def _build_detector(_config: AppConfig) -> ObjectDetector:
+    """Build the configured ObjectDetector seam (stub until ONNX adapter lands)."""
+    return StubDetector()
 
 
 @app.callback()
@@ -82,10 +87,18 @@ def replay(
         min=0.001,
         help="Seconds between replayed frames (defaults to video FPS or 1.0s for images).",
     ),
+    no_veto: bool = typer.Option(
+        False,
+        "--no-veto",
+        help="Disable full-frame Safety Veto for this run (does not modify config).",
+    ),
 ) -> None:
     """Replay local media through the core policy pipeline in dry-run mode."""
     try:
         app_config = load_config(config)
+        veto_overridden = no_veto and app_config.safety_veto.enabled
+        if veto_overridden:
+            app_config = app_config.with_veto_disabled()
         clock = _ReplayClock(start_wall=datetime.now())
         media_source = LocalMediaSource(
             path=path,
@@ -106,7 +119,7 @@ def replay(
     pipeline = DetectionPipeline(
         config=app_config,
         frame_source=_ClockSyncedFrameSource(media_source, clock),
-        detector=StubDetector(),
+        detector=_build_detector(app_config),
         actuator=actuator,
         clock=clock,
     )
@@ -116,8 +129,16 @@ def replay(
         typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(code=1) from exc
 
+    if veto_overridden:
+        veto_status = "disabled (--no-veto)"
+    elif not app_config.safety_veto.enabled:
+        veto_status = "disabled"
+    else:
+        veto_status = "enabled"
+
     typer.echo(f"Replay source: {path}")
     typer.echo("Actuator mode: dry-run (no hardware accessed)")
+    typer.echo(f"Safety Veto: {veto_status}")
     typer.echo(f"Frames processed: {summary.frames_processed}")
     typer.echo(f"Pulses fired: {summary.pulses_fired}")
     typer.echo("Decision breakdown:")

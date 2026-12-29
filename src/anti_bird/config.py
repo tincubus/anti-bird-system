@@ -101,6 +101,13 @@ class PulseConfig(_StrictModel):
         return self
 
 
+def _normalize_non_empty_labels(labels: tuple[str, ...], field_name: str) -> tuple[str, ...]:
+    stripped = tuple(label.strip() for label in labels)
+    if any(not label for label in stripped):
+        raise ValueError(f"{field_name} must not contain blank strings.")
+    return stripped
+
+
 class DetectorConfig(_StrictModel):
     """Detector class label configuration."""
 
@@ -109,9 +116,19 @@ class DetectorConfig(_StrictModel):
     @field_validator("bird_labels")
     @classmethod
     def _non_empty_labels(cls, labels: tuple[str, ...]) -> tuple[str, ...]:
-        if any(not label.strip() for label in labels):
-            raise ValueError("bird_labels must not contain blank strings.")
-        return labels
+        return _normalize_non_empty_labels(labels, "bird_labels")
+
+
+class SafetyVetoConfig(_StrictModel):
+    """Full-frame Safety Veto class configuration."""
+
+    enabled: bool = True
+    veto_labels: tuple[str, ...] = Field(default=("person", "cat", "dog"), min_length=1)
+
+    @field_validator("veto_labels")
+    @classmethod
+    def _non_empty_labels(cls, labels: tuple[str, ...]) -> tuple[str, ...]:
+        return _normalize_non_empty_labels(labels, "veto_labels")
 
 
 class AppConfig(_StrictModel):
@@ -124,6 +141,13 @@ class AppConfig(_StrictModel):
     max_activations_per_hour: int = Field(ge=1)
     pulse: PulseConfig
     detector: DetectorConfig = Field(default_factory=DetectorConfig)
+    safety_veto: SafetyVetoConfig = Field(default_factory=SafetyVetoConfig)
+
+    def with_veto_disabled(self) -> AppConfig:
+        """Return a copy of this configuration with Safety Veto disabled."""
+        return self.model_copy(
+            update={"safety_veto": self.safety_veto.model_copy(update={"enabled": False})}
+        )
 
 
 def format_validation_error(exc: ValidationError) -> str:
