@@ -329,8 +329,8 @@ def test_cli_replay_safety_veto_and_no_veto_flag(
         box=BoundingBox(x1=200.0, y1=200.0, x2=240.0, y2=260.0),
     )
     monkeypatch.setattr(
-        "anti_bird.cli.StubDetector",
-        lambda: ScriptedDetector(
+        "anti_bird.cli._build_detector",
+        lambda _config: ScriptedDetector(
             {
                 0: (bird,),
                 1: (bird,),
@@ -345,7 +345,7 @@ def test_cli_replay_safety_veto_and_no_veto_flag(
         ["replay", str(media_dir), "--config", str(config_file), "--frame-interval", "1.0"],
     )
     assert vetoed.exit_code == 0, vetoed.output
-    assert "Safety Veto: enabled" in vetoed.output
+    assert "Safety Veto: enabled\n" in vetoed.output
     assert "Pulses fired: 0" in vetoed.output
     assert "unconfirmed_presence: 2" in vetoed.output
     assert "safety_veto: 1" in vetoed.output
@@ -363,8 +363,22 @@ def test_cli_replay_safety_veto_and_no_veto_flag(
         ],
     )
     assert overridden.exit_code == 0, overridden.output
-    assert "Safety Veto: disabled" in overridden.output
+    assert "Safety Veto: disabled (--no-veto)\n" in overridden.output
     assert "Pulses fired: 1" in overridden.output
     assert "unconfirmed_presence: 2" in overridden.output
     assert "triggered: 1" in overridden.output
     assert config_file.read_text(encoding="utf-8") == yaml_content
+
+    disabled_config = _write_config(
+        tmp_path,
+        _VALID_CONFIG_YAML + "safety_veto:\n  enabled: false\n",
+    )
+    disabled_run = runner.invoke(
+        app,
+        ["replay", str(media_dir), "--config", str(disabled_config), "--frame-interval", "1.0"],
+    )
+    assert disabled_run.exit_code == 0, disabled_run.output
+    assert "Safety Veto: disabled\n" in disabled_run.output
+    assert "--no-veto" not in disabled_run.output
+    assert "Pulses fired: 1" in disabled_run.output
+    assert "triggered: 1" in disabled_run.output

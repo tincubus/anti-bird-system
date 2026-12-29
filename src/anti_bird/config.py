@@ -101,6 +101,13 @@ class PulseConfig(_StrictModel):
         return self
 
 
+def _normalize_non_empty_labels(labels: tuple[str, ...], field_name: str) -> tuple[str, ...]:
+    stripped = tuple(label.strip() for label in labels)
+    if any(not label for label in stripped):
+        raise ValueError(f"{field_name} must not contain blank strings.")
+    return stripped
+
+
 class DetectorConfig(_StrictModel):
     """Detector class label configuration."""
 
@@ -109,9 +116,7 @@ class DetectorConfig(_StrictModel):
     @field_validator("bird_labels")
     @classmethod
     def _non_empty_labels(cls, labels: tuple[str, ...]) -> tuple[str, ...]:
-        if any(not label.strip() for label in labels):
-            raise ValueError("bird_labels must not contain blank strings.")
-        return labels
+        return _normalize_non_empty_labels(labels, "bird_labels")
 
 
 class SafetyVetoConfig(_StrictModel):
@@ -123,9 +128,7 @@ class SafetyVetoConfig(_StrictModel):
     @field_validator("veto_labels")
     @classmethod
     def _non_empty_labels(cls, labels: tuple[str, ...]) -> tuple[str, ...]:
-        if any(not label.strip() for label in labels):
-            raise ValueError("veto_labels must not contain blank strings.")
-        return labels
+        return _normalize_non_empty_labels(labels, "veto_labels")
 
 
 class AppConfig(_StrictModel):

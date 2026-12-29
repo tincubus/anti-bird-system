@@ -397,3 +397,15 @@ def test_with_veto_disabled_returns_new_config_without_mutating_original(tmp_pat
     assert original.safety_veto.enabled is True
     assert overridden.safety_veto.enabled is False
     assert overridden.safety_veto.veto_labels == ("person", "cat")
+
+
+def test_load_config_strips_whitespace_from_labels(tmp_path: Path) -> None:
+    raw = _valid_raw_config()
+    raw["detector"] = {"bird_labels": [" bird ", "pigeon\t"]}
+    raw["safety_veto"] = {"enabled": True, "veto_labels": [" person ", " cat\n", "\tdog"]}
+    config_file = _write_yaml(tmp_path / "padded_labels.yaml", raw)
+
+    config = load_config(config_file)
+
+    assert config.detector.bird_labels == ("bird", "pigeon")
+    assert config.safety_veto.veto_labels == ("person", "cat", "dog")

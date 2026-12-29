@@ -1,4 +1,4 @@
-"""Deterministic trigger policy enforcing Protected Zone, Confirmed Presence, and rate caps."""
+"""Trigger policy for Protected Zone, Confirmed Presence, Safety Veto, and rate caps."""
 
 from __future__ import annotations
 
