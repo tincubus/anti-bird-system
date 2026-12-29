@@ -10,6 +10,7 @@ from anti_bird.adapters.local_media_source import LocalMediaSource
 from anti_bird.cli import app
 from anti_bird.domain import BoundingBox, Detection
 from tests.fakes import ScriptedDetector, VirtualClock
+from tests.onnx_helpers import write_constant_yolo_model
 
 _VALID_CONFIG_YAML = """
 protected_zone:
@@ -389,43 +390,6 @@ def test_cli_replay_safety_veto_and_no_veto_flag(
     assert "triggered: 1" in disabled_run.output
 
 
-def _write_cli_yolo_model(
-    path: Path,
-    output_array: np.ndarray[tuple[int, ...], np.dtype[np.float32]],
-    *,
-    input_size: int = 64,
-) -> Path:
-    import onnx
-    from onnx import TensorProto, helper, numpy_helper
-
-    output_f32 = np.asarray(output_array, dtype=np.float32)
-    graph = helper.make_graph(
-        nodes=[
-            helper.make_node("ReduceMax", ["images"], ["img_max"], keepdims=0),
-            helper.make_node("Mul", ["img_max", "zero"], ["zero_term"]),
-            helper.make_node("Add", ["const_out", "zero_term"], ["output0"]),
-        ],
-        name="cli_replay_yolo",
-        inputs=[
-            helper.make_tensor_value_info(
-                "images", TensorProto.FLOAT, [1, 3, input_size, input_size]
-            )
-        ],
-        outputs=[
-            helper.make_tensor_value_info("output0", TensorProto.FLOAT, list(output_f32.shape))
-        ],
-        initializer=[
-            numpy_helper.from_array(output_f32, name="const_out"),
-            numpy_helper.from_array(np.array(0.0, dtype=np.float32), name="zero"),
-        ],
-    )
-    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)])
-    model.ir_version = 9
-    onnx.checker.check_model(model)
-    onnx.save(model, str(path))
-    return path
-
-
 def test_cli_replay_runs_real_onnx_model_and_triggers_deterrence_pulse(tmp_path: Path) -> None:
     media_dir = tmp_path / "frames"
     media_dir.mkdir()
@@ -435,7 +399,7 @@ def test_cli_replay_runs_real_onnx_model_and_triggers_deterrence_pulse(tmp_path:
     # Custom class map: class 0="human", class 2="sparrow" (inside Protected Zone [0..100, 0..100]).
     raw_out = np.zeros((1, 7, 1), dtype=np.float32)
     raw_out[0, :, 0] = [32.0, 32.0, 20.0, 20.0, 0.0, 0.0, 0.92]
-    _write_cli_yolo_model(tmp_path / "bird.onnx", raw_out, input_size=64)
+    write_constant_yolo_model(tmp_path / "bird.onnx", raw_out, input_size=64)
 
     config_file = _write_config(
         tmp_path,
@@ -478,7 +442,7 @@ def test_cli_replay_real_onnx_model_enforces_safety_veto_and_no_veto_override(
     raw_out = np.zeros((1, 6, 2), dtype=np.float32)
     raw_out[0, :, 0] = [32.0, 32.0, 20.0, 20.0, 0.95, 0.0]
     raw_out[0, :, 1] = [32.0, 32.0, 20.0, 20.0, 0.0, 0.85]
-    _write_cli_yolo_model(tmp_path / "bird_and_person.onnx", raw_out, input_size=64)
+    write_constant_yolo_model(tmp_path / "bird_and_person.onnx", raw_out, input_size=64)
 
     config_file = _write_config(
         tmp_path,

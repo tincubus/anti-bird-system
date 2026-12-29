@@ -694,3 +694,84 @@ def test_load_config_rejects_unknown_detector_keys(tmp_path: Path) -> None:
 
     with pytest.raises(ValidationError, match="rtsp_password"):
         load_config(config_file)
+
+
+def test_load_config_rejects_empty_veto_class_ids_when_model_and_veto_enabled(
+    tmp_path: Path,
+) -> None:
+    raw = _valid_raw_config()
+    raw["detector"] = {
+        "model_path": "bird_only.onnx",
+        "bird_class_ids": {0: "bird"},
+        "veto_class_ids": {},
+    }
+    raw["safety_veto"] = {"enabled": True}
+    config_file = _write_yaml(tmp_path / "unsafe_bird_only.yaml", raw)
+
+    with pytest.raises(ValidationError) as exc_info:
+        load_config(config_file)
+
+    assert "safety_veto.veto_labels" in format_validation_error(exc_info.value)
+
+
+def test_load_config_rejects_disjoint_explicit_veto_and_bird_labels_when_model_set(
+    tmp_path: Path,
+) -> None:
+    raw_veto = _valid_raw_config()
+    raw_veto["detector"] = {
+        "model_path": "m.onnx",
+        "bird_class_ids": {0: "bird"},
+        "veto_class_ids": {1: "person"},
+    }
+    raw_veto["safety_veto"] = {"enabled": True, "veto_labels": ["fox"]}
+    veto_file = _write_yaml(tmp_path / "disjoint_veto.yaml", raw_veto)
+    with pytest.raises(ValidationError) as veto_exc:
+        load_config(veto_file)
+    assert "safety_veto.veto_labels" in format_validation_error(veto_exc.value)
+
+    raw_bird = _valid_raw_config()
+    raw_bird["detector"] = {
+        "model_path": "m.onnx",
+        "bird_class_ids": {0: "sparrow"},
+        "bird_labels": ["pigeon"],
+        "veto_class_ids": {1: "person"},
+    }
+    bird_file = _write_yaml(tmp_path / "disjoint_bird.yaml", raw_bird)
+    with pytest.raises(ValidationError) as bird_exc:
+        load_config(bird_file)
+    assert "detector.bird_labels" in format_validation_error(bird_exc.value)
+
+
+def test_load_config_rejects_overlapping_bird_and_veto_label_strings(tmp_path: Path) -> None:
+    raw = _valid_raw_config()
+    raw["detector"] = {
+        "bird_class_ids": {0: "bird"},
+        "veto_class_ids": {1: "bird"},
+    }
+    config_file = _write_yaml(tmp_path / "overlap_labels.yaml", raw)
+
+    with pytest.raises(ValidationError, match="same label"):
+        load_config(config_file)
+
+
+def test_load_config_resolves_tilde_and_symlink_model_paths(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real_dir = tmp_path / "real_models"
+    real_dir.mkdir()
+    real_model = real_dir / "yolo.onnx"
+    real_model.write_bytes(b"placeholder")
+    link_model = tmp_path / "link.onnx"
+    link_model.symlink_to(real_model)
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    raw_tilde = _valid_raw_config()
+    raw_tilde["detector"] = {"model_path": "~/real_models/yolo.onnx"}
+    tilde_cfg = load_config(_write_yaml(tmp_path / "tilde.yaml", raw_tilde))
+    assert tilde_cfg.detector.model_path == real_model.resolve()
+
+    raw_link = _valid_raw_config()
+    raw_link["detector"] = {"model_path": str(link_model)}
+    link_cfg = load_config(_write_yaml(tmp_path / "link.yaml", raw_link))
+    assert link_cfg.detector.model_path == real_model.resolve()

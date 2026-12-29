@@ -31,8 +31,8 @@ class _LetterboxMeta:
 def _to_rgb(image: NDArray[np.uint8]) -> NDArray[np.uint8]:
     if not isinstance(image, np.ndarray) or image.size == 0:
         raise ValueError("Frame image must not be empty.")
-    if not np.issubdtype(image.dtype, np.integer) and not np.all(np.isfinite(image)):
-        raise ValueError("Frame image must contain only finite pixel values.")
+    if image.dtype != np.uint8:
+        raise ValueError("Frame image must have dtype uint8.")
     if image.ndim == 2:
         return np.asarray(cv2.cvtColor(image, cv2.COLOR_GRAY2RGB), dtype=np.uint8)
     if image.ndim == 3:
@@ -82,12 +82,14 @@ def _letterbox(
 
 def _normalize_predictions(
     raw_output: NDArray[np.float32],
-    max_class_id: int,
+    min_features: int,
 ) -> NDArray[np.float32]:
     """Convert YOLO output tensor to shape (num_anchors, 4 + num_classes).
 
     Supports canonical Ultralytics `(1, 4 + C, N)` and transposed `(1, N, 4 + C)` layouts.
-    Canonical layout wins when `dim1 <= dim2` or when `dim2 < 5`.
+    Uses `min_features = max_class_id + 5` to disambiguate axes: if only one axis can hold
+    `min_features`, that axis is the feature dimension; if both qualify, canonical layout wins
+    when `dim1 <= dim2` and transposed layout wins when `dim1 > dim2`.
     """
     if raw_output.ndim != 3 or raw_output.shape[0] != 1:
         raise ValueError(
@@ -97,22 +99,16 @@ def _normalize_predictions(
         raise ValueError("ONNX model output contains non-finite values.")
 
     dim1, dim2 = int(raw_output.shape[1]), int(raw_output.shape[2])
-    if dim1 < 5 and dim2 < 5:
-        raise ValueError(
-            f"ONNX model output must contain at least 5 feature channels (got {raw_output.shape})."
-        )
-
-    if dim1 <= dim2:
-        predictions = raw_output[0].T if dim1 >= 5 else raw_output[0]
+    dim1_ok = dim1 >= min_features
+    dim2_ok = dim2 >= min_features
+    if not dim1_ok and not dim2_ok:
+        raise ValueError("Configured class ID is out of range for ONNX model output size.")
+    if dim1_ok and not dim2_ok:
+        predictions = raw_output[0].T
+    elif dim2_ok and not dim1_ok:
+        predictions = raw_output[0]
     else:
-        predictions = raw_output[0] if dim2 >= 5 else raw_output[0].T
-
-    num_classes = int(predictions.shape[1]) - 4
-    if max_class_id >= num_classes:
-        raise ValueError(
-            f"Configured class ID {max_class_id} is out of range for model with "
-            f"{num_classes} classes."
-        )
+        predictions = raw_output[0].T if dim1 <= dim2 else raw_output[0]
     return np.asarray(predictions, dtype=np.float32)
 
 
@@ -151,13 +147,34 @@ def _nms_indices(
     return kept
 
 
+def _validate_model_input_spec(input_meta: Any, input_size: int) -> None:
+    if input_meta.type != "tensor(float)":
+        raise ValueError(
+            f"ONNX model input must be float32 ('tensor(float)'), got '{input_meta.type}'."
+        )
+    shape = input_meta.shape
+    if len(shape) != 4:
+        raise ValueError(f"ONNX model input must be 4D NCHW (got rank {len(shape)}).")
+    expected_dims = (
+        ("batch", 1),
+        ("channels", 3),
+        ("height", input_size),
+        ("width", input_size),
+    )
+    for (dim_name, expected), actual in zip(expected_dims, shape, strict=True):
+        if isinstance(actual, int) and not isinstance(actual, bool) and actual != expected:
+            raise ValueError(
+                f"ONNX model input {dim_name} dimension must be {expected} (got {actual})."
+            )
+
+
 class OnnxYoloDetector:
     """Runs CPU-only YOLOv8/YOLOv11 ONNX inference implementing ObjectDetector."""
 
     def __init__(self, config: DetectorConfig) -> None:
         if config.model_path is None:
             raise ValueError("detector.model_path must be configured for ONNX inference.")
-        model_path = config.model_path
+        model_path = config.model_path.expanduser()
         if not model_path.exists():
             raise FileNotFoundError(f"ONNX model file not found: {model_path}")
         if not model_path.is_file():
@@ -177,8 +194,11 @@ class OnnxYoloDetector:
         if len(inputs) != 1:
             raise ValueError(f"ONNX model must have exactly one input tensor (got {len(inputs)}).")
         outputs = self._session.get_outputs()
-        if not outputs:
-            raise ValueError("ONNX model must expose at least one output tensor.")
+        if len(outputs) != 1:
+            raise ValueError(
+                f"ONNX model must expose exactly one output tensor (got {len(outputs)})."
+            )
+        _validate_model_input_spec(inputs[0], config.input_size)
 
         self._input_name: str = inputs[0].name
         self._output_name: str = outputs[0].name
@@ -186,7 +206,7 @@ class OnnxYoloDetector:
         self._confidence_threshold = config.confidence_threshold
         self._iou_threshold = config.iou_threshold
         self._class_labels: dict[int, str] = {**config.bird_class_ids, **config.veto_class_ids}
-        self._max_class_id = max(self._class_labels)
+        self._min_features = max(self._class_labels) + 5
 
     def detect(self, frame: Frame) -> Sequence[Detection]:
         """Preprocess frame, run CPU ONNX inference, and emit NMS-filtered detections."""
@@ -198,9 +218,11 @@ class OnnxYoloDetector:
 
         predictions = _normalize_predictions(
             np.asarray(raw_outputs[0], dtype=np.float32),
-            self._max_class_id,
+            self._min_features,
         )
-        detections: list[Detection] = []
+        candidates_by_label: dict[
+            str, tuple[list[tuple[float, float, float, float]], list[float]]
+        ] = {}
         max_w = float(meta.orig_width)
         max_h = float(meta.orig_height)
         for class_id, label in sorted(self._class_labels.items()):
@@ -209,8 +231,6 @@ class OnnxYoloDetector:
             if candidate_indices.size == 0:
                 continue
 
-            class_boxes: list[tuple[float, float, float, float]] = []
-            class_scores: list[float] = []
             for index in candidate_indices:
                 cx, cy, w, h = (float(v) for v in predictions[index, :4])
                 x1 = max(0.0, min(max_w, (cx - w / 2.0 - meta.pad_left) / meta.scale_x))
@@ -219,11 +239,13 @@ class OnnxYoloDetector:
                 y2 = max(0.0, min(max_h, (cy + h / 2.0 - meta.pad_top) / meta.scale_y))
                 if x2 <= x1 or y2 <= y1:
                     continue
+                class_boxes, class_scores = candidates_by_label.setdefault(label, ([], []))
                 class_boxes.append((x1, y1, x2, y2))
                 class_scores.append(float(scores[index]))
 
-            if not class_boxes:
-                continue
+        detections: list[Detection] = []
+        for label in sorted(candidates_by_label):
+            class_boxes, class_scores = candidates_by_label[label]
             boxes_arr = np.asarray(class_boxes, dtype=np.float64)
             scores_arr = np.asarray(class_scores, dtype=np.float64)
             for keep_idx in _nms_indices(boxes_arr, scores_arr, self._iou_threshold):

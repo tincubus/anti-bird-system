@@ -6,7 +6,6 @@ from datetime import datetime
 from pathlib import Path
 
 import numpy as np
-import onnx
 import pytest
 from numpy.typing import NDArray
 from onnx import TensorProto, helper, numpy_helper
@@ -14,18 +13,13 @@ from onnx import TensorProto, helper, numpy_helper
 from anti_bird.adapters.onnx_detector import OnnxYoloDetector
 from anti_bird.config import DetectorConfig
 from anti_bird.domain import Frame
+from tests.onnx_helpers import save_model, write_constant_yolo_model
 
 _NOW = datetime(2026, 12, 29, 10, 0, 0)
 
 
 def _make_frame(image: NDArray[np.uint8], sequence: int = 0) -> Frame:
     return Frame(image=image, timestamp=_NOW, monotonic_time=float(sequence), sequence=sequence)
-
-
-def _save_model(model: onnx.ModelProto, path: Path) -> Path:
-    onnx.checker.check_model(model)
-    onnx.save(model, str(path))
-    return path
 
 
 def _write_expected_input_check_model(
@@ -83,7 +77,7 @@ def _write_expected_input_check_model(
     )
     model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)])
     model.ir_version = 9
-    return _save_model(model, path)
+    return save_model(model, path)
 
 
 def test_onnx_detector_preprocesses_bgr_with_rgb_swap_normalization_and_letterbox_padding(
@@ -169,41 +163,6 @@ def test_onnx_detector_rejects_empty_and_invalid_frame_shapes(tmp_path: Path) ->
             detector.detect(_make_frame(bad))
 
 
-def _write_constant_yolo_model(
-    path: Path,
-    output_array: NDArray[np.float32],
-    *,
-    input_size: int = 640,
-) -> Path:
-    """Build an ONNX model emitting output_array while reading the input tensor."""
-    output_f32 = np.asarray(output_array, dtype=np.float32)
-    initializers = [
-        numpy_helper.from_array(output_f32, name="const_out"),
-        numpy_helper.from_array(np.array(0.0, dtype=np.float32), name="zero"),
-    ]
-    nodes = [
-        helper.make_node("ReduceMax", ["images"], ["img_max"], keepdims=0),
-        helper.make_node("Mul", ["img_max", "zero"], ["zero_term"]),
-        helper.make_node("Add", ["const_out", "zero_term"], ["output0"]),
-    ]
-    graph = helper.make_graph(
-        nodes=nodes,
-        name="constant_yolo",
-        inputs=[
-            helper.make_tensor_value_info(
-                "images", TensorProto.FLOAT, [1, 3, input_size, input_size]
-            )
-        ],
-        outputs=[
-            helper.make_tensor_value_info("output0", TensorProto.FLOAT, list(output_f32.shape))
-        ],
-        initializer=initializers,
-    )
-    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)])
-    model.ir_version = 9
-    return _save_model(model, path)
-
-
 @pytest.mark.parametrize(
     ("frame_w", "frame_h", "input_size", "letterbox_xywh", "expected_xyxy"),
     [
@@ -229,7 +188,7 @@ def test_onnx_detector_unscales_letterbox_coordinates_for_non_square_frames(
     cx, cy, bw, bh = letterbox_xywh
     raw_out = np.zeros((1, 6, 1), dtype=np.float32)
     raw_out[0, :, 0] = [cx, cy, bw, bh, 0.88, 0.01]
-    model_path = _write_constant_yolo_model(
+    model_path = write_constant_yolo_model(
         tmp_path / "unscale.onnx", raw_out, input_size=input_size
     )
     detector = OnnxYoloDetector(
@@ -259,7 +218,7 @@ def test_onnx_detector_clamps_boxes_to_frame_and_drops_degenerate_boxes(tmp_path
     raw_out[0, :, 0] = [320.0, 320.0, 900.0, 900.0, 0.9, 0.0]
     raw_out[0, :, 1] = [100.0, 50.0, 40.0, 40.0, 0.95, 0.0]
     raw_out[0, :, 2] = [100.0, 200.0, 0.0, 40.0, 0.95, 0.0]
-    model_path = _write_constant_yolo_model(tmp_path / "clamp.onnx", raw_out, input_size=640)
+    model_path = write_constant_yolo_model(tmp_path / "clamp.onnx", raw_out, input_size=640)
     detector = OnnxYoloDetector(
         DetectorConfig(
             model_path=model_path,
@@ -282,7 +241,7 @@ def test_onnx_detector_parses_canonical_and_transposed_yolo_layouts(tmp_path: Pa
     transposed = np.zeros((1, 10, 6), dtype=np.float32)
     transposed[0, 2, :] = [100.0, 120.0, 40.0, 20.0, 0.91, 0.0]
     transposed[0, 7, :] = [300.0, 200.0, 60.0, 80.0, 0.0, 0.85]
-    transposed_path = _write_constant_yolo_model(
+    transposed_path = write_constant_yolo_model(
         tmp_path / "transposed.onnx", transposed, input_size=640
     )
     detector_t = OnnxYoloDetector(
@@ -307,7 +266,7 @@ def test_onnx_detector_parses_canonical_and_transposed_yolo_layouts(tmp_path: Pa
     # Canonical layout where 4+C=6 > N=3 (tiny synthetic graph must stay canonical)
     canonical_small = np.zeros((1, 6, 3), dtype=np.float32)
     canonical_small[0, :, 1] = [200.0, 200.0, 50.0, 50.0, 0.77, 0.0]
-    canonical_path = _write_constant_yolo_model(
+    canonical_path = write_constant_yolo_model(
         tmp_path / "canonical_small.onnx", canonical_small, input_size=640
     )
     detector_c = OnnxYoloDetector(
@@ -330,7 +289,7 @@ def test_onnx_detector_enforces_exact_confidence_threshold_boundary(tmp_path: Pa
     raw_out = np.zeros((1, 6, 2), dtype=np.float32)
     raw_out[0, :, 0] = [100.0, 100.0, 20.0, 20.0, 0.50, 0.0]
     raw_out[0, :, 1] = [300.0, 300.0, 20.0, 20.0, 0.4999, 0.0]
-    model_path = _write_constant_yolo_model(tmp_path / "conf.onnx", raw_out, input_size=640)
+    model_path = write_constant_yolo_model(tmp_path / "conf.onnx", raw_out, input_size=640)
     detector = OnnxYoloDetector(
         DetectorConfig(
             model_path=model_path,
@@ -362,7 +321,7 @@ def test_onnx_detector_rejects_non_finite_and_invalid_output_tensors(
     tmp_path: Path,
     bad_output: NDArray[np.float32],
 ) -> None:
-    model_path = _write_constant_yolo_model(tmp_path / "bad_out.onnx", bad_output, input_size=64)
+    model_path = write_constant_yolo_model(tmp_path / "bad_out.onnx", bad_output, input_size=64)
     detector = OnnxYoloDetector(
         DetectorConfig(
             model_path=model_path,
@@ -381,7 +340,7 @@ def test_onnx_detector_raises_when_configured_class_id_exceeds_model_classes(
 ) -> None:
     # Model has only 2 classes (4 + 2 = 6 features), but config expects default COCO class 14.
     raw_out = np.zeros((1, 6, 10), dtype=np.float32)
-    model_path = _write_constant_yolo_model(tmp_path / "two_class.onnx", raw_out, input_size=64)
+    model_path = write_constant_yolo_model(tmp_path / "two_class.onnx", raw_out, input_size=64)
     detector = OnnxYoloDetector(
         DetectorConfig(
             model_path=model_path,
@@ -409,7 +368,7 @@ def test_onnx_detector_applies_class_wise_nms_and_preserves_overlapping_veto_cla
     raw_out[0, :, 2] = [10.0, 5.0, 20.0, 10.0, 0.70, 0.0]
     raw_out[0, :, 3] = [5.0, 5.0, 10.0, 10.0, 0.0, 0.60]
 
-    model_path = _write_constant_yolo_model(tmp_path / "nms.onnx", raw_out, input_size=100)
+    model_path = write_constant_yolo_model(tmp_path / "nms.onnx", raw_out, input_size=100)
     detector = OnnxYoloDetector(
         DetectorConfig(
             model_path=model_path,
@@ -444,7 +403,7 @@ def test_onnx_detector_swaps_custom_class_id_mapping_via_yaml_without_code_chang
     raw_out = np.zeros((1, 7, 2), dtype=np.float32)
     raw_out[0, :, 0] = [32.0, 32.0, 20.0, 20.0, 0.05, 0.01, 0.92]
     raw_out[0, :, 1] = [10.0, 10.0, 12.0, 12.0, 0.88, 0.01, 0.02]
-    _write_constant_yolo_model(tmp_path / "custom.onnx", raw_out, input_size=64)
+    write_constant_yolo_model(tmp_path / "custom.onnx", raw_out, input_size=64)
 
     config_file = tmp_path / "config.yaml"
     config_file.write_text(
@@ -527,7 +486,7 @@ def test_onnx_detector_rejects_missing_directory_corrupt_and_multi_input_models(
         opset_imports=[helper.make_opsetid("", 17)],
     )
     two_input_model.ir_version = 9
-    two_input_path = _save_model(two_input_model, tmp_path / "two_inputs.onnx")
+    two_input_path = save_model(two_input_model, tmp_path / "two_inputs.onnx")
     with pytest.raises(ValueError, match="exactly one input"):
         OnnxYoloDetector(DetectorConfig(model_path=two_input_path))
 
@@ -540,7 +499,9 @@ def test_runtime_dependencies_include_onnxruntime_without_torch_or_ultralytics()
     pyproject_path = Path(__file__).resolve().parent.parent / "pyproject.toml"
     data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
     raw_deps: list[str] = data["project"]["dependencies"]
-    dep_names = {re.split(r"[<>=!~;\[\s]", dep, maxsplit=1)[0].lower() for dep in raw_deps}
+    dep_names = {
+        re.split(r"[<>=!~;\[\s]", dep, maxsplit=1)[0].lower().replace("_", "-") for dep in raw_deps
+    }
 
     assert "onnxruntime" in dep_names
     assert "onnxruntime-gpu" not in dep_names
@@ -550,3 +511,316 @@ def test_runtime_dependencies_include_onnxruntime_without_torch_or_ultralytics()
     assert "opencv-python" not in dep_names
     assert "torch" not in sys.modules
     assert "ultralytics" not in sys.modules
+
+
+def test_onnx_detector_layout_heuristic_uses_max_class_id_and_handles_edge_shapes(
+    tmp_path: Path,
+) -> None:
+    frame = _make_frame(np.zeros((64, 64, 3), dtype=np.uint8))
+
+    # (1, 5, 84) with max_class_id=16 (min_features=21) -> transposed (5 anchors, 80 classes).
+    t_coco = np.zeros((1, 5, 84), dtype=np.float32)
+    t_coco[0, 3, :4] = [32.0, 32.0, 20.0, 20.0]
+    t_coco[0, 3, 4 + 14] = 0.88
+    t_coco_path = write_constant_yolo_model(tmp_path / "t_coco.onnx", t_coco, input_size=64)
+    dets_t_coco = OnnxYoloDetector(
+        DetectorConfig(model_path=t_coco_path, input_size=64, confidence_threshold=0.5)
+    ).detect(frame)
+    assert [(d.label, round(d.confidence, 2)) for d in dets_t_coco] == [("bird", 0.88)]
+
+    # (1, 5, 84) with max_class_id=0 (min_features=5) -> both >= 5, dim1 <= dim2 -> canonical.
+    c_one = np.zeros((1, 5, 84), dtype=np.float32)
+    c_one[0, :4, 10] = [32.0, 32.0, 20.0, 20.0]
+    c_one[0, 4, 10] = 0.91
+    c_one_path = write_constant_yolo_model(tmp_path / "c_one.onnx", c_one, input_size=64)
+    dets_c_one = OnnxYoloDetector(
+        DetectorConfig(
+            model_path=c_one_path,
+            input_size=64,
+            confidence_threshold=0.5,
+            bird_class_ids={0: "bird"},
+            veto_class_ids={},
+        )
+    ).detect(frame)
+    assert [(d.label, round(d.confidence, 2)) for d in dets_c_one] == [("bird", 0.91)]
+
+    # (1, 84, 5) with max_class_id=16 (min_features=21) -> canonical (80 classes, 5 anchors).
+    c_coco = np.zeros((1, 84, 5), dtype=np.float32)
+    c_coco[0, :4, 2] = [32.0, 32.0, 20.0, 20.0]
+    c_coco[0, 4 + 14, 2] = 0.84
+    c_coco_path = write_constant_yolo_model(tmp_path / "c_coco.onnx", c_coco, input_size=64)
+    dets_c_coco = OnnxYoloDetector(
+        DetectorConfig(model_path=c_coco_path, input_size=64, confidence_threshold=0.5)
+    ).detect(frame)
+    assert [(d.label, round(d.confidence, 2)) for d in dets_c_coco] == [("bird", 0.84)]
+
+    # (1, 84, 5) with max_class_id=0 (min_features=5) -> both >= 5, dim1 > dim2 -> transposed.
+    t_one = np.zeros((1, 84, 5), dtype=np.float32)
+    t_one[0, 12, :4] = [32.0, 32.0, 20.0, 20.0]
+    t_one[0, 12, 4] = 0.79
+    t_one_path = write_constant_yolo_model(tmp_path / "t_one.onnx", t_one, input_size=64)
+    dets_t_one = OnnxYoloDetector(
+        DetectorConfig(
+            model_path=t_one_path,
+            input_size=64,
+            confidence_threshold=0.5,
+            bird_class_ids={0: "bird"},
+            veto_class_ids={},
+        )
+    ).detect(frame)
+    assert [(d.label, round(d.confidence, 2)) for d in dets_t_one] == [("bird", 0.79)]
+
+    # (1, 2, 6) with max_class_id=1 -> transposed (2 anchors, 2 classes).
+    t_tiny = np.zeros((1, 2, 6), dtype=np.float32)
+    t_tiny[0, 1, :] = [32.0, 32.0, 20.0, 20.0, 0.82, 0.0]
+    t_tiny_path = write_constant_yolo_model(tmp_path / "t_tiny.onnx", t_tiny, input_size=64)
+    dets_t_tiny = OnnxYoloDetector(
+        DetectorConfig(
+            model_path=t_tiny_path,
+            input_size=64,
+            confidence_threshold=0.5,
+            bird_class_ids={0: "bird"},
+            veto_class_ids={1: "person"},
+        )
+    ).detect(frame)
+    assert [(d.label, round(d.confidence, 2)) for d in dets_t_tiny] == [("bird", 0.82)]
+
+    # (1, 6, 6) tie -> canonical (dim1 <= dim2).
+    tie = np.zeros((1, 6, 6), dtype=np.float32)
+    tie[0, :, 4] = [32.0, 32.0, 20.0, 20.0, 0.73, 0.0]
+    tie_path = write_constant_yolo_model(tmp_path / "tie.onnx", tie, input_size=64)
+    dets_tie = OnnxYoloDetector(
+        DetectorConfig(
+            model_path=tie_path,
+            input_size=64,
+            confidence_threshold=0.5,
+            bird_class_ids={0: "bird"},
+            veto_class_ids={1: "person"},
+        )
+    ).detect(frame)
+    assert [(d.label, round(d.confidence, 2)) for d in dets_tie] == [("bird", 0.73)]
+
+    # (1, 6, 0) zero anchors -> returns empty tuple cleanly.
+    empty = np.zeros((1, 6, 0), dtype=np.float32)
+    empty_path = write_constant_yolo_model(tmp_path / "empty.onnx", empty, input_size=64)
+    dets_empty = OnnxYoloDetector(
+        DetectorConfig(
+            model_path=empty_path,
+            input_size=64,
+            confidence_threshold=0.5,
+            bird_class_ids={0: "bird"},
+            veto_class_ids={1: "person"},
+        )
+    ).detect(frame)
+    assert dets_empty == ()
+
+
+def test_onnx_detector_nms_groups_by_mapped_label_across_duplicate_bird_class_ids(
+    tmp_path: Path,
+) -> None:
+    # Classes 14 and 17 both map to "bird"; overlapping boxes must deduplicate.
+    # Class 0 maps to "person" at the same box and must survive for Safety Veto.
+    raw_out = np.zeros((1, 22, 3), dtype=np.float32)
+    raw_out[0, :4, 0] = [50.0, 50.0, 20.0, 20.0]
+    raw_out[0, 4 + 14, 0] = 0.92
+    raw_out[0, :4, 1] = [52.0, 50.0, 20.0, 20.0]
+    raw_out[0, 4 + 17, 1] = 0.80
+    raw_out[0, :4, 2] = [50.0, 50.0, 20.0, 20.0]
+    raw_out[0, 4 + 0, 2] = 0.65
+
+    model_path = write_constant_yolo_model(tmp_path / "dup_label.onnx", raw_out, input_size=100)
+    detector = OnnxYoloDetector(
+        DetectorConfig(
+            model_path=model_path,
+            input_size=100,
+            confidence_threshold=0.5,
+            iou_threshold=0.5,
+            bird_class_ids={14: "bird", 17: "bird"},
+            veto_class_ids={0: "person"},
+        )
+    )
+
+    detections = detector.detect(_make_frame(np.zeros((100, 100, 3), dtype=np.uint8)))
+
+    assert [(d.label, round(d.confidence, 2)) for d in detections] == [
+        ("bird", 0.92),
+        ("person", 0.65),
+    ]
+
+
+def test_onnx_detector_validates_input_dtype_shape_multi_output_and_dynamic_dims(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    raw_out = np.zeros((1, 6, 2), dtype=np.float32)
+
+    # Dynamic batch/spatial dims accepted.
+    dyn_path = write_constant_yolo_model(
+        tmp_path / "dyn.onnx",
+        raw_out,
+        input_shape=["batch", 3, "height", "width"],
+    )
+    dyn_detector = OnnxYoloDetector(
+        DetectorConfig(
+            model_path=dyn_path,
+            input_size=64,
+            bird_class_ids={0: "bird"},
+            veto_class_ids={1: "person"},
+        )
+    )
+    assert dyn_detector.detect(_make_frame(np.zeros((64, 64, 3), dtype=np.uint8))) == ()
+
+    # ~ expansion directly in OnnxYoloDetector.__init__
+    monkeypatch.setenv("HOME", str(tmp_path))
+    tilde_detector = OnnxYoloDetector(
+        DetectorConfig(
+            model_path=Path("~/dyn.onnx"),
+            input_size=64,
+            bird_class_ids={0: "bird"},
+            veto_class_ids={1: "person"},
+        )
+    )
+    assert tilde_detector.detect(_make_frame(np.zeros((64, 64, 3), dtype=np.uint8))) == ()
+
+    # float16 input rejected at init.
+    fp16_path = write_constant_yolo_model(
+        tmp_path / "fp16.onnx",
+        raw_out,
+        input_size=64,
+        input_type=TensorProto.FLOAT16,
+    )
+    with pytest.raises(ValueError, match="float32"):
+        OnnxYoloDetector(
+            DetectorConfig(
+                model_path=fp16_path,
+                input_size=64,
+                bird_class_ids={0: "bird"},
+                veto_class_ids={1: "person"},
+            )
+        )
+
+    # Fixed batch > 1 rejected at init.
+    batch2_path = write_constant_yolo_model(
+        tmp_path / "batch2.onnx",
+        raw_out,
+        input_shape=[2, 3, 64, 64],
+    )
+    with pytest.raises(ValueError, match="batch"):
+        OnnxYoloDetector(
+            DetectorConfig(
+                model_path=batch2_path,
+                input_size=64,
+                bird_class_ids={0: "bird"},
+                veto_class_ids={1: "person"},
+            )
+        )
+
+    # Fixed input_size mismatch rejected at init.
+    size32_path = write_constant_yolo_model(
+        tmp_path / "size32.onnx",
+        raw_out,
+        input_shape=[1, 3, 32, 32],
+    )
+    with pytest.raises(ValueError, match="height"):
+        OnnxYoloDetector(
+            DetectorConfig(
+                model_path=size32_path,
+                input_size=64,
+                bird_class_ids={0: "bird"},
+                veto_class_ids={1: "person"},
+            )
+        )
+
+    # Multi-output model rejected at init.
+    multi_out_path = write_constant_yolo_model(
+        tmp_path / "multi_out.onnx",
+        raw_out,
+        input_size=64,
+        extra_output=True,
+    )
+    with pytest.raises(ValueError, match="exactly one output"):
+        OnnxYoloDetector(
+            DetectorConfig(
+                model_path=multi_out_path,
+                input_size=64,
+                bird_class_ids={0: "bird"},
+                veto_class_ids={1: "person"},
+            )
+        )
+
+
+def test_onnx_detector_rejects_neginf_output_and_non_uint8_frame(tmp_path: Path) -> None:
+    neginf_out = np.full((1, 6, 1), -np.inf, dtype=np.float32)
+    neginf_path = write_constant_yolo_model(tmp_path / "neginf.onnx", neginf_out, input_size=64)
+    detector = OnnxYoloDetector(
+        DetectorConfig(
+            model_path=neginf_path,
+            input_size=64,
+            bird_class_ids={0: "bird"},
+            veto_class_ids={1: "person"},
+        )
+    )
+    with pytest.raises(ValueError, match="non-finite"):
+        detector.detect(_make_frame(np.zeros((64, 64, 3), dtype=np.uint8)))
+
+    valid_path = write_constant_yolo_model(
+        tmp_path / "valid.onnx",
+        np.zeros((1, 6, 1), dtype=np.float32),
+        input_size=64,
+    )
+    valid_detector = OnnxYoloDetector(
+        DetectorConfig(
+            model_path=valid_path,
+            input_size=64,
+            bird_class_ids={0: "bird"},
+            veto_class_ids={1: "person"},
+        )
+    )
+    float_image = np.zeros((64, 64, 3), dtype=np.float64)
+    with pytest.raises(ValueError, match="uint8"):
+        valid_detector.detect(_make_frame(float_image))  # type: ignore[arg-type]
+
+
+def test_onnx_detector_does_not_leak_raw_ort_exception_text_on_load_or_inference_failure(
+    tmp_path: Path,
+) -> None:
+    corrupt = tmp_path / "corrupt.onnx"
+    corrupt.write_bytes(b"not-a-valid-onnx-protobuf")
+    with pytest.raises(ValueError, match="Unable to load ONNX model") as load_exc:
+        OnnxYoloDetector(DetectorConfig(model_path=corrupt))
+    assert "Protobuf parsing failed" not in str(load_exc.value)
+    assert "ONNXRuntimeError" not in str(load_exc.value)
+
+    # Valid graph that triggers a real ORT runtime error (Gather out-of-bounds) during run().
+    bad_run_graph = helper.make_graph(
+        nodes=[
+            helper.make_node("ReduceMax", ["images"], ["img_max"], keepdims=0),
+            helper.make_node("Gather", ["one_elem", "oob_idx"], ["bad_val"], axis=0),
+            helper.make_node("Add", ["img_max", "bad_val"], ["sum_val"]),
+            helper.make_node("Add", ["const_out", "sum_val"], ["output0"]),
+        ],
+        name="runtime_fail_yolo",
+        inputs=[helper.make_tensor_value_info("images", TensorProto.FLOAT, [1, 3, 64, 64])],
+        outputs=[helper.make_tensor_value_info("output0", TensorProto.FLOAT, [1, 6, 1])],
+        initializer=[
+            numpy_helper.from_array(np.array([1.0], dtype=np.float32), name="one_elem"),
+            numpy_helper.from_array(np.array([99], dtype=np.int64), name="oob_idx"),
+            numpy_helper.from_array(np.zeros((1, 6, 1), dtype=np.float32), name="const_out"),
+        ],
+    )
+    bad_run_model = helper.make_model(bad_run_graph, opset_imports=[helper.make_opsetid("", 17)])
+    bad_run_model.ir_version = 9
+    bad_run_path = save_model(bad_run_model, tmp_path / "bad_run.onnx")
+    detector = OnnxYoloDetector(
+        DetectorConfig(
+            model_path=bad_run_path,
+            input_size=64,
+            bird_class_ids={0: "bird"},
+            veto_class_ids={1: "person"},
+        )
+    )
+    with pytest.raises(ValueError, match="ONNX inference failed") as run_exc:
+        detector.detect(_make_frame(np.zeros((64, 64, 3), dtype=np.uint8)))
+    assert "ONNXRuntimeError" not in str(run_exc.value)
+    assert "idx" not in str(run_exc.value).lower()
+    assert "99" not in str(run_exc.value)

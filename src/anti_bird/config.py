@@ -132,6 +132,12 @@ def _validate_class_id_map(value: object, *, allow_empty: bool) -> dict[int, str
     return normalized
 
 
+def _reject_bool_numeric(value: object) -> object:
+    if isinstance(value, bool):
+        raise ValueError("Must be a numeric value, not a boolean.")
+    return value
+
+
 class DetectorConfig(_StrictModel):
     """ONNX YOLO detector model, threshold, and class mapping configuration."""
 
@@ -169,9 +175,7 @@ class DetectorConfig(_StrictModel):
     @field_validator("confidence_threshold", "iou_threshold", mode="before")
     @classmethod
     def _reject_bool_thresholds(cls, value: object) -> object:
-        if isinstance(value, bool):
-            raise ValueError("Must be a numeric value, not a boolean.")
-        return value
+        return _reject_bool_numeric(value)
 
     @field_validator("bird_class_ids", mode="before")
     @classmethod
@@ -192,6 +196,8 @@ class DetectorConfig(_StrictModel):
     def _validate_and_sync(self) -> DetectorConfig:
         if set(self.bird_class_ids) & set(self.veto_class_ids):
             raise ValueError("bird_class_ids and veto_class_ids must not share the same class ID.")
+        if set(self.bird_class_ids.values()) & set(self.veto_class_ids.values()):
+            raise ValueError("bird_class_ids and veto_class_ids must not share the same label.")
         if "bird_class_ids" in self.model_fields_set and "bird_labels" not in self.model_fields_set:
             synced_labels = tuple(dict.fromkeys(self.bird_class_ids.values()))
             object.__setattr__(self, "bird_labels", synced_labels)
@@ -234,9 +240,7 @@ class MotionGateConfig(_StrictModel):
     )
     @classmethod
     def _reject_bool_float_fields(cls, value: object) -> object:
-        if isinstance(value, bool):
-            raise ValueError("Must be a numeric value, not a boolean.")
-        return value
+        return _reject_bool_numeric(value)
 
     @field_validator("blur_kernel_size", mode="before")
     @classmethod
@@ -267,15 +271,31 @@ class AppConfig(_StrictModel):
     motion_gate: MotionGateConfig = Field(default_factory=MotionGateConfig)
 
     @model_validator(mode="after")
-    def _sync_veto_labels_from_class_ids(self) -> AppConfig:
+    def _sync_and_validate_detector_labels(self) -> AppConfig:
+        safety_veto = self.safety_veto
         if (
             "veto_class_ids" in self.detector.model_fields_set
-            and "veto_labels" not in self.safety_veto.model_fields_set
+            and "veto_labels" not in safety_veto.model_fields_set
             and self.detector.veto_class_ids
         ):
             synced_veto_labels = tuple(dict.fromkeys(self.detector.veto_class_ids.values()))
-            updated_veto = self.safety_veto.model_copy(update={"veto_labels": synced_veto_labels})
-            object.__setattr__(self, "safety_veto", updated_veto)
+            safety_veto = safety_veto.model_copy(update={"veto_labels": synced_veto_labels})
+            object.__setattr__(self, "safety_veto", safety_veto)
+
+        if self.detector.model_path is not None:
+            if safety_veto.enabled and not (
+                set(safety_veto.veto_labels) & set(self.detector.veto_class_ids.values())
+            ):
+                raise ValueError(
+                    "safety_veto.veto_labels must include at least one label from "
+                    "detector.veto_class_ids when Safety Veto is enabled and "
+                    "detector.model_path is set."
+                )
+            if not (set(self.detector.bird_labels) & set(self.detector.bird_class_ids.values())):
+                raise ValueError(
+                    "detector.bird_labels must include at least one label from "
+                    "detector.bird_class_ids when detector.model_path is set."
+                )
         return self
 
     def with_veto_disabled(self) -> AppConfig:
@@ -318,7 +338,9 @@ def load_config(path: Path) -> AppConfig:
     if model_path is not None:
         expanded = model_path.expanduser()
         resolved = (
-            expanded if expanded.is_absolute() else (path.parent.resolve() / expanded).resolve()
+            expanded.resolve()
+            if expanded.is_absolute()
+            else (path.parent.resolve() / expanded).resolve()
         )
         config = config.model_copy(
             update={"detector": config.detector.model_copy(update={"model_path": resolved})}
