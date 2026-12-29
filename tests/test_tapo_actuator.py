@@ -644,6 +644,114 @@ async def test_fire_completes_async_turn_off_and_records_clock_on_double_cancell
     assert device.is_on is False
     assert device.events == ["turn_on", "turn_off_start", "turn_off_done"]
     assert actuator._last_off_monotonic == 42.0
+    assert actuator.last_off_confirmed is True
+
+
+@pytest.mark.asyncio
+async def test_fire_distinguishes_kasa_timeout_and_bounds_recovery_turn_off() -> None:
+    pulse = DeterrencePulse(
+        segments=(PulseSegment(on_seconds=3.0, off_seconds=3.0),),
+        reason="kasa-timeout",
+    )
+    kasa_timeout_device = FakeTapoDevice(on_turn_on=kasa.TimeoutError("rpc timeout"))
+    kasa_actuator = AsyncTapoActuator(
+        host="192.168.1.50",
+        credentials=_make_credentials(),
+        config=ActuatorConfig(tapo_host="192.168.1.50"),
+        device_factory=lambda _h, _c: _return_device(kasa_timeout_device),
+    )
+    with pytest.raises(ActuatorConnectionError) as conn_exc:
+        await kasa_actuator.fire(pulse)
+    assert conn_exc.value.__cause__ is None
+    assert conn_exc.value.__suppress_context__ is True
+    assert kasa_timeout_device.events == ["turn_on", "turn_off"]
+
+    hang_off_cancelled = False
+
+    class HangOffAfterTurnOnError(FakeTapoDevice):
+        async def turn_on(self) -> dict[str, object]:
+            self.events.append("turn_on")
+            raise KasaException("boom")
+
+        async def turn_off(self) -> dict[str, object]:
+            nonlocal hang_off_cancelled
+            self.events.append("turn_off_start")
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                hang_off_cancelled = True
+                raise
+            return {}
+
+    hang_device = HangOffAfterTurnOnError()
+    hang_actuator = AsyncTapoActuator(
+        host="192.168.1.50",
+        credentials=_make_credentials(),
+        config=ActuatorConfig(tapo_host="192.168.1.50"),
+        device_factory=lambda _h, _c: _return_device(hang_device),
+        shutdown_timeout_seconds=0.05,
+    )
+    with pytest.raises(ActuatorConnectionError):
+        await asyncio.wait_for(hang_actuator.fire(pulse), timeout=1.0)
+    assert hang_device.events == ["turn_on", "turn_off_start"]
+    assert hang_off_cancelled is True
+    assert hang_actuator.last_off_confirmed is False
+
+
+@pytest.mark.parametrize("use_fallback", [False, True])
+@pytest.mark.parametrize("handler_kind", ["custom", "sig_ign"])
+def test_tapo_deterrent_actuator_preserves_custom_and_sig_ign_handlers(
+    monkeypatch: pytest.MonkeyPatch,
+    use_fallback: bool,
+    handler_kind: str,
+) -> None:
+    if use_fallback:
+        orig_new_event_loop = asyncio.new_event_loop
+
+        def _new_loop_without_signal_handler() -> asyncio.AbstractEventLoop:
+            loop = orig_new_event_loop()
+
+            def _raise_not_implemented(*_args: object, **_kwargs: object) -> None:
+                raise NotImplementedError("fallback test")
+
+            monkeypatch.setattr(loop, "add_signal_handler", _raise_not_implemented)
+            return loop
+
+        monkeypatch.setattr(asyncio, "new_event_loop", _new_loop_without_signal_handler)
+
+    def _custom_handler(_signum: int, _frame: object) -> None:
+        return None
+
+    previous = signal.getsignal(signal.SIGTERM)
+    if handler_kind == "custom":
+        signal.signal(signal.SIGTERM, _custom_handler)
+    else:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    initial_handler = signal.getsignal(signal.SIGTERM)
+    try:
+        device = FakeTapoDevice()
+        now = 0.0
+
+        async def fake_sleep(seconds: float) -> None:
+            nonlocal now
+            now += seconds
+
+        actuator = TapoDeterrentActuator(
+            host="192.168.1.50",
+            credentials=_make_credentials(),
+            config=ActuatorConfig(tapo_host="192.168.1.50"),
+            device_factory=lambda _h, _c: _return_device(device),
+            sleep=fake_sleep,
+            clock=lambda: now,
+        )
+        try:
+            actuator.startup_safe_off()
+        finally:
+            actuator.shutdown_off()
+
+        assert signal.getsignal(signal.SIGTERM) is initial_handler
+    finally:
+        signal.signal(signal.SIGTERM, previous)
 
 
 @pytest.mark.parametrize("sig", ["SIGINT", "SIGTERM"])
