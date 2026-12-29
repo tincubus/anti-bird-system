@@ -12,9 +12,11 @@ from anti_bird.config import (
     PointConfig,
     ProtectedZoneConfig,
     PulseConfig,
+    SafetyVetoConfig,
 )
 from anti_bird.domain import BoundingBox, DecisionKind, Detection, DeterrencePulse
 from anti_bird.pipeline import DetectionPipeline
+from anti_bird.policy import TriggerPolicy
 from tests.fakes import FakeFrameSource, ScriptedDetector, VirtualClock
 
 
@@ -33,6 +35,8 @@ def _make_config(
     cooldown_seconds: float = 60.0,
     max_activations_per_hour: int = 2,
     bird_labels: tuple[str, ...] = ("bird",),
+    safety_veto_enabled: bool = True,
+    veto_labels: tuple[str, ...] = ("person", "cat", "dog"),
 ) -> AppConfig:
     return AppConfig(
         protected_zone=ProtectedZoneConfig(
@@ -56,6 +60,7 @@ def _make_config(
             max_segments=3,
         ),
         detector=DetectorConfig(bird_labels=bird_labels),
+        safety_veto=SafetyVetoConfig(enabled=safety_veto_enabled, veto_labels=veto_labels),
     )
 
 
@@ -558,3 +563,253 @@ def test_pipeline_always_calls_shutdown_off_and_closes_source_on_errors(
     assert actuator.events[-1] == "shutdown_off"
 
 
+def test_safety_veto_suppresses_pulse_when_person_is_outside_protected_zone() -> None:
+    base = datetime(2026, 12, 29, 10, 0, 0)
+    steps = [(base + timedelta(seconds=float(i)), float(i)) for i in range(3)]
+    clock = VirtualClock(start_wall=base, start_monotonic=0.0)
+    source = FakeFrameSource(clock, steps)
+    bird = _bird_at(50.0, 50.0)
+    outside_person = _bird_at(250.0, 250.0, label="person")
+    detector = ScriptedDetector(
+        {
+            0: (bird,),
+            1: (bird,),
+            2: (bird, outside_person),
+        }
+    )
+    actuator = DryRunActuator()
+
+    summary = DetectionPipeline(
+        config=_make_config(min_detections=3, window_seconds=5.0),
+        frame_source=source,
+        detector=detector,
+        actuator=actuator,
+        clock=clock,
+        rng=random.Random(1),
+    ).run()
+
+    assert summary.pulses_fired == 0
+    assert summary.decision_counts == {
+        DecisionKind.UNCONFIRMED_PRESENCE: 2,
+        DecisionKind.SAFETY_VETO: 1,
+    }
+    assert actuator.recorded_pulses == []
+
+
+@pytest.mark.parametrize("veto_label", ["person", "cat", "dog"])
+@pytest.mark.parametrize(
+    ("veto_x", "veto_y"),
+    [(250.0, 250.0), (50.0, 50.0)],  # outside Protected Zone, inside Protected Zone
+)
+def test_safety_veto_suppresses_all_default_veto_classes_full_frame(
+    veto_label: str,
+    veto_x: float,
+    veto_y: float,
+) -> None:
+    base = datetime(2026, 12, 29, 10, 0, 0)
+    steps = [(base + timedelta(seconds=float(i)), float(i)) for i in range(3)]
+    clock = VirtualClock(start_wall=base, start_monotonic=0.0)
+    source = FakeFrameSource(clock, steps)
+    bird = _bird_at(50.0, 50.0)
+    veto_entity = _bird_at(veto_x, veto_y, label=veto_label)
+    detector = ScriptedDetector(
+        {
+            0: (bird,),
+            1: (bird,),
+            2: (bird, veto_entity),
+        }
+    )
+    actuator = DryRunActuator()
+
+    summary = DetectionPipeline(
+        config=_make_config(min_detections=3, window_seconds=5.0),
+        frame_source=source,
+        detector=detector,
+        actuator=actuator,
+        clock=clock,
+        rng=random.Random(1),
+    ).run()
+
+    assert summary.pulses_fired == 0
+    assert summary.decision_counts == {
+        DecisionKind.UNCONFIRMED_PRESENCE: 2,
+        DecisionKind.SAFETY_VETO: 1,
+    }
+    assert actuator.recorded_pulses == []
+
+
+@pytest.mark.parametrize(
+    ("other_x", "other_y"),
+    [(250.0, 250.0), (50.0, 50.0)],
+)
+def test_non_veto_label_does_not_suppress_deterrence_pulse(
+    other_x: float,
+    other_y: float,
+) -> None:
+    base = datetime(2026, 12, 29, 10, 0, 0)
+    steps = [(base + timedelta(seconds=float(i)), float(i)) for i in range(3)]
+    clock = VirtualClock(start_wall=base, start_monotonic=0.0)
+    source = FakeFrameSource(clock, steps)
+    bird = _bird_at(50.0, 50.0)
+    other = _bird_at(other_x, other_y, label="chair")
+    detector = ScriptedDetector({0: (bird,), 1: (bird,), 2: (bird, other)})
+    actuator = DryRunActuator()
+
+    summary = DetectionPipeline(
+        config=_make_config(min_detections=3, window_seconds=5.0),
+        frame_source=source,
+        detector=detector,
+        actuator=actuator,
+        clock=clock,
+        rng=random.Random(2),
+    ).run()
+
+    assert summary.pulses_fired == 1
+    assert summary.decision_counts == {
+        DecisionKind.UNCONFIRMED_PRESENCE: 2,
+        DecisionKind.TRIGGERED: 1,
+    }
+
+
+def test_safety_veto_preserves_confirmed_presence_and_does_not_consume_cooldown_or_cap() -> None:
+    # With max_activations_per_hour=2 and cooldown_seconds=60.0:
+    # - A veto on frame 2 does not start cooldown or consume hourly cap, and
+    #   preserving presence lets frame 3 fire immediately once the person leaves.
+    # - A veto during cooldown still reports SAFETY_VETO and does not extend cooldown.
+    base = datetime(2026, 12, 29, 10, 0, 0)
+    steps = [
+        (base, 0.0),  # 1/3
+        (base, 1.0),  # 2/3
+        (base, 2.0),  # 3/3 + person -> SAFETY_VETO (does NOT consume cap/cooldown/presence)
+        (base, 3.0),  # 4/3, clear -> TRIGGER #1
+        (base, 10.0),  # 1/3 post-trigger
+        (base, 11.0),  # 2/3 post-trigger
+        (base, 12.0),  # 3/3 + cat during cooldown -> SAFETY_VETO (does NOT reset cooldown)
+        (base, 60.0),  # 1/3 fresh
+        (base, 61.0),  # 2/3 fresh
+        (base, 62.9),  # 3/3 -> COOLDOWN_ACTIVE (59.9s since t=3.0)
+        (base, 63.0),  # 4/3 -> TRIGGER #2 (60.0s since t=3.0)
+    ]
+    clock = VirtualClock(start_wall=base, start_monotonic=0.0)
+    source = FakeFrameSource(clock, steps)
+    bird = _bird_at(50.0, 50.0)
+    outside_person = _bird_at(200.0, 200.0, label="person")
+    outside_cat = _bird_at(180.0, 20.0, label="cat")
+    detector = ScriptedDetector(
+        {
+            0: (bird,),
+            1: (bird,),
+            2: (bird, outside_person),
+            3: (bird,),
+            4: (bird,),
+            5: (bird,),
+            6: (bird, outside_cat),
+            7: (bird,),
+            8: (bird,),
+            9: (bird,),
+            10: (bird,),
+        }
+    )
+    actuator = DryRunActuator()
+
+    summary = DetectionPipeline(
+        config=_make_config(
+            min_detections=3,
+            window_seconds=5.0,
+            cooldown_seconds=60.0,
+            max_activations_per_hour=2,
+        ),
+        frame_source=source,
+        detector=detector,
+        actuator=actuator,
+        clock=clock,
+        rng=random.Random(5),
+    ).run()
+
+    assert summary.pulses_fired == 2
+    assert summary.decision_counts == {
+        DecisionKind.UNCONFIRMED_PRESENCE: 6,
+        DecisionKind.SAFETY_VETO: 2,
+        DecisionKind.COOLDOWN_ACTIVE: 1,
+        DecisionKind.TRIGGERED: 2,
+    }
+
+
+def test_safety_veto_disabled_in_config_allows_trigger_with_person_present() -> None:
+    base = datetime(2026, 12, 29, 10, 0, 0)
+    steps = [(base + timedelta(seconds=float(i)), float(i)) for i in range(3)]
+    clock = VirtualClock(start_wall=base, start_monotonic=0.0)
+    source = FakeFrameSource(clock, steps)
+    bird = _bird_at(50.0, 50.0)
+    outside_person = _bird_at(250.0, 250.0, label="person")
+    detector = ScriptedDetector(
+        {
+            0: (bird, outside_person),
+            1: (bird, outside_person),
+            2: (bird, outside_person),
+        }
+    )
+    actuator = DryRunActuator()
+
+    summary = DetectionPipeline(
+        config=_make_config(min_detections=3, window_seconds=5.0, safety_veto_enabled=False),
+        frame_source=source,
+        detector=detector,
+        actuator=actuator,
+        clock=clock,
+        rng=random.Random(3),
+    ).run()
+
+    assert summary.pulses_fired == 1
+    assert summary.decision_counts == {
+        DecisionKind.UNCONFIRMED_PRESENCE: 2,
+        DecisionKind.TRIGGERED: 1,
+    }
+
+
+def test_active_window_precedes_safety_veto() -> None:
+    night = datetime(2026, 12, 29, 3, 0, 0)
+    clock = VirtualClock(start_wall=night, start_monotonic=0.0)
+    source = FakeFrameSource(clock, [(night, 0.0)])
+    bird = _bird_at(50.0, 50.0)
+    person = _bird_at(250.0, 250.0, label="person")
+    detector = ScriptedDetector({0: (bird, person)})
+    actuator = DryRunActuator()
+
+    summary = DetectionPipeline(
+        config=_make_config(
+            min_detections=1,
+            active_start="06:00",
+            active_end="19:00",
+        ),
+        frame_source=source,
+        detector=detector,
+        actuator=actuator,
+        clock=clock,
+    ).run()
+
+    assert summary.pulses_fired == 0
+    assert summary.decision_counts == {DecisionKind.OUTSIDE_ACTIVE_WINDOW: 1}
+
+
+def test_policy_decision_exposes_veto_detections_and_no_pulse_on_safety_veto() -> None:
+    """Verifies the PolicyDecision contract returned directly by TriggerPolicy."""
+    now = datetime(2026, 12, 29, 10, 0, 0)
+    clock = VirtualClock(start_wall=now, start_monotonic=0.0)
+    policy = TriggerPolicy(
+        config=_make_config(min_detections=1, window_seconds=5.0),
+        clock=clock,
+    )
+    bird = _bird_at(50.0, 50.0)
+    outside_person = _bird_at(250.0, 250.0, label="person")
+    inside_dog = _bird_at(60.0, 60.0, label="dog")
+
+    decision = policy.evaluate((bird, outside_person, inside_dog))
+
+    assert decision.kind is DecisionKind.SAFETY_VETO
+    assert decision.timestamp == now
+    assert decision.bird_detections == (bird,)
+    assert decision.veto_detections == (outside_person, inside_dog)
+    assert decision.pulse is None
+    assert "dog" in decision.reason
+    assert "person" in decision.reason

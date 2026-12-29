@@ -82,10 +82,17 @@ def replay(
         min=0.001,
         help="Seconds between replayed frames (defaults to video FPS or 1.0s for images).",
     ),
+    no_veto: bool = typer.Option(
+        False,
+        "--no-veto",
+        help="Disable full-frame Safety Veto for this run (does not modify config).",
+    ),
 ) -> None:
     """Replay local media through the core policy pipeline in dry-run mode."""
     try:
         app_config = load_config(config)
+        if no_veto:
+            app_config = app_config.with_veto_disabled()
         clock = _ReplayClock(start_wall=datetime.now())
         media_source = LocalMediaSource(
             path=path,
@@ -116,8 +123,13 @@ def replay(
         typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(code=1) from exc
 
+    veto_status = "enabled" if app_config.safety_veto.enabled else "disabled"
+    if no_veto:
+        veto_status = "disabled (--no-veto)"
+
     typer.echo(f"Replay source: {path}")
     typer.echo("Actuator mode: dry-run (no hardware accessed)")
+    typer.echo(f"Safety Veto: {veto_status}")
     typer.echo(f"Frames processed: {summary.frames_processed}")
     typer.echo(f"Pulses fired: {summary.pulses_fired}")
     typer.echo("Decision breakdown:")

@@ -91,6 +91,8 @@ pulse:
     assert config.pulse.min_segments == 1
     assert config.pulse.max_segments == 3
     assert config.detector.bird_labels == ("bird",)
+    assert config.safety_veto.enabled is True
+    assert config.safety_veto.veto_labels == ("person", "cat", "dog")
 
 
 @pytest.mark.parametrize(
@@ -337,3 +339,61 @@ def test_load_config_errors_on_missing_file_and_non_mapping_yaml(tmp_path: Path)
     with pytest.raises(ValueError, match="mapping"):
         load_config(list_yaml)
 
+
+def test_load_config_parses_safety_veto_overrides(tmp_path: Path) -> None:
+    raw = _valid_raw_config()
+    raw["safety_veto"] = {"enabled": False, "veto_labels": ["person", "fox"]}
+    config_file = _write_yaml(tmp_path / "veto.yaml", raw)
+
+    config = load_config(config_file)
+
+    assert config.safety_veto.enabled is False
+    assert config.safety_veto.veto_labels == ("person", "fox")
+
+
+@pytest.mark.parametrize(
+    "bad_labels",
+    [
+        [],
+        ["person", "   "],
+        ["super-secret-value", ""],
+        [123],
+    ],
+)
+def test_load_config_rejects_invalid_safety_veto_labels_without_echoing_input(
+    tmp_path: Path,
+    bad_labels: list[Any],
+) -> None:
+    raw = _valid_raw_config()
+    raw["safety_veto"] = {"veto_labels": bad_labels}
+    config_file = _write_yaml(tmp_path / "bad_veto.yaml", raw)
+
+    with pytest.raises(ValidationError) as exc_info:
+        load_config(config_file)
+
+    formatted = format_validation_error(exc_info.value)
+    assert "safety_veto.veto_labels" in formatted
+    assert "super-secret-value" not in formatted
+    assert "123" not in formatted
+
+
+def test_load_config_rejects_unknown_safety_veto_keys(tmp_path: Path) -> None:
+    raw = _valid_raw_config()
+    raw["safety_veto"] = {"enabled": True, "tapo_password": "secret"}
+    config_file = _write_yaml(tmp_path / "bad_veto_key.yaml", raw)
+
+    with pytest.raises(ValidationError, match="tapo_password"):
+        load_config(config_file)
+
+
+def test_with_veto_disabled_returns_new_config_without_mutating_original(tmp_path: Path) -> None:
+    raw = _valid_raw_config()
+    raw["safety_veto"] = {"enabled": True, "veto_labels": ["person", "cat"]}
+    config_file = _write_yaml(tmp_path / "veto_on.yaml", raw)
+
+    original = load_config(config_file)
+    overridden = original.with_veto_disabled()
+
+    assert original.safety_veto.enabled is True
+    assert overridden.safety_veto.enabled is False
+    assert overridden.safety_veto.veto_labels == ("person", "cat")

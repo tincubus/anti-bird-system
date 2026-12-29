@@ -20,7 +20,8 @@ _ONE_HOUR_SECONDS = 3600.0
 
 
 class TriggerPolicy:
-    """Evaluates detections against Active Window, Protected Zone, Confirmed Presence, and caps.
+    """Evaluates detections against Active Window, Protected Zone, Confirmed Presence,
+    Safety Veto, and rate caps.
 
     Wall-clock time (`clock.now()`) governs the local Active Window check, while
     monotonic time (`clock.monotonic()`) governs sliding-window Confirmed Presence,
@@ -38,6 +39,7 @@ class TriggerPolicy:
         self._rng = rng if rng is not None else random.Random()
         self._zone = config.protected_zone.to_polygon()
         self._bird_labels = frozenset(config.detector.bird_labels)
+        self._veto_labels = frozenset(config.safety_veto.veto_labels)
         self._presence_timestamps: deque[float] = deque()
         self._activation_timestamps: deque[float] = deque()
         self._last_activation_monotonic: float | None = None
@@ -89,6 +91,23 @@ class TriggerPolicy:
                     f"Confirmed Presence pending ({len(self._presence_timestamps)}/{required})."
                 ),
             )
+
+        if self._config.safety_veto.enabled:
+            veto_hits = tuple(
+                detection for detection in detections if detection.label in self._veto_labels
+            )
+            if veto_hits:
+                labels_seen = ", ".join(sorted({detection.label for detection in veto_hits}))
+                # Preserve _presence_timestamps so a person briefly walking past does not
+                # reset Confirmed Presence progress; stale hits still expire after window_seconds.
+                return PolicyDecision(
+                    kind=DecisionKind.SAFETY_VETO,
+                    timestamp=now,
+                    bird_detections=birds_in_zone,
+                    veto_detections=veto_hits,
+                    pulse=None,
+                    reason=f"Safety Veto active ({labels_seen} detected in full frame).",
+                )
 
         if (
             self._last_activation_monotonic is not None

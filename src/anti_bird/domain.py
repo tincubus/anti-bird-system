@@ -150,6 +150,7 @@ class DecisionKind(StrEnum):
     NO_BIRD = "no_bird"
     OUTSIDE_ACTIVE_WINDOW = "outside_active_window"
     UNCONFIRMED_PRESENCE = "unconfirmed_presence"
+    SAFETY_VETO = "safety_veto"
     COOLDOWN_ACTIVE = "cooldown_active"
     HOURLY_CAP_REACHED = "hourly_cap_reached"
     TRIGGERED = "triggered"
@@ -162,5 +163,6 @@ class PolicyDecision:
     kind: DecisionKind
     timestamp: datetime
     bird_detections: tuple[Detection, ...]
+    veto_detections: tuple[Detection, ...] = ()
     pulse: DeterrencePulse | None = None
     reason: str = ""

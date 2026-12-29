@@ -8,7 +8,8 @@ from typer.testing import CliRunner
 
 from anti_bird.adapters.local_media_source import LocalMediaSource
 from anti_bird.cli import app
-from tests.fakes import VirtualClock
+from anti_bird.domain import BoundingBox, Detection
+from tests.fakes import ScriptedDetector, VirtualClock
 
 _VALID_CONFIG_YAML = """
 protected_zone:
@@ -304,3 +305,66 @@ def test_local_media_source_uses_video_fps_spacing_when_interval_omitted(
 
     assert len(frames) == 3
     assert [frame.monotonic_time for frame in frames] == [5.0, 5.5, 6.0]
+
+
+def test_cli_replay_safety_veto_and_no_veto_flag(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    media_dir = tmp_path / "veto_frames"
+    media_dir.mkdir()
+    for index in range(3):
+        _write_solid_image(media_dir / f"frame_{index}.png", 20 + index)
+
+    yaml_content = _VALID_CONFIG_YAML + "safety_veto:\n  enabled: true\n"
+    config_file = _write_config(tmp_path, yaml_content)
+    bird = Detection(
+        label="bird",
+        confidence=0.9,
+        box=BoundingBox(x1=45.0, y1=45.0, x2=55.0, y2=55.0),
+    )
+    outside_person = Detection(
+        label="person",
+        confidence=0.95,
+        box=BoundingBox(x1=200.0, y1=200.0, x2=240.0, y2=260.0),
+    )
+    monkeypatch.setattr(
+        "anti_bird.cli.StubDetector",
+        lambda: ScriptedDetector(
+            {
+                0: (bird,),
+                1: (bird,),
+                2: (bird, outside_person),
+            }
+        ),
+    )
+    runner = CliRunner()
+
+    vetoed = runner.invoke(
+        app,
+        ["replay", str(media_dir), "--config", str(config_file), "--frame-interval", "1.0"],
+    )
+    assert vetoed.exit_code == 0, vetoed.output
+    assert "Safety Veto: enabled" in vetoed.output
+    assert "Pulses fired: 0" in vetoed.output
+    assert "unconfirmed_presence: 2" in vetoed.output
+    assert "safety_veto: 1" in vetoed.output
+
+    overridden = runner.invoke(
+        app,
+        [
+            "replay",
+            str(media_dir),
+            "--config",
+            str(config_file),
+            "--frame-interval",
+            "1.0",
+            "--no-veto",
+        ],
+    )
+    assert overridden.exit_code == 0, overridden.output
+    assert "Safety Veto: disabled" in overridden.output
+    assert "Pulses fired: 1" in overridden.output
+    assert "unconfirmed_presence: 2" in overridden.output
+    assert "triggered: 1" in overridden.output
+    assert config_file.read_text(encoding="utf-8") == yaml_content
