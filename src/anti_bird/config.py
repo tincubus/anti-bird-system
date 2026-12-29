@@ -108,15 +108,94 @@ def _normalize_non_empty_labels(labels: tuple[str, ...], field_name: str) -> tup
     return stripped
 
 
-class DetectorConfig(_StrictModel):
-    """Detector class label configuration."""
+_DEFAULT_BIRD_CLASS_IDS: dict[int, str] = {14: "bird"}
+_DEFAULT_VETO_CLASS_IDS: dict[int, str] = {0: "person", 15: "cat", 16: "dog"}
 
+
+def _validate_class_id_map(value: object, *, allow_empty: bool) -> dict[int, str]:
+    if not isinstance(value, dict):
+        raise ValueError(
+            "Class ID mapping must be a mapping of non-negative integer IDs to labels."
+        )
+    if not allow_empty and not value:
+        raise ValueError("Class ID mapping must contain at least one entry.")
+    normalized: dict[int, str] = {}
+    for key, raw_label in value.items():
+        if isinstance(key, bool) or not isinstance(key, int) or key < 0:
+            raise ValueError("Class IDs must be non-negative integers.")
+        if not isinstance(raw_label, str):
+            raise ValueError("Class labels must be non-empty strings.")
+        label = raw_label.strip()
+        if not label:
+            raise ValueError("Class labels must be non-empty strings.")
+        normalized[key] = label
+    return normalized
+
+
+class DetectorConfig(_StrictModel):
+    """ONNX YOLO detector model, threshold, and class mapping configuration."""
+
+    model_path: Path | None = None
+    input_size: int = Field(default=640, gt=0)
+    confidence_threshold: float = Field(default=0.25, ge=0.0, le=1.0, allow_inf_nan=False)
+    iou_threshold: float = Field(default=0.45, gt=0.0, le=1.0, allow_inf_nan=False)
+    bird_class_ids: dict[int, str] = Field(default_factory=lambda: dict(_DEFAULT_BIRD_CLASS_IDS))
+    veto_class_ids: dict[int, str] = Field(default_factory=lambda: dict(_DEFAULT_VETO_CLASS_IDS))
     bird_labels: tuple[str, ...] = Field(default=("bird",), min_length=1)
+
+    @field_validator("model_path", mode="before")
+    @classmethod
+    def _validate_model_path(cls, value: object) -> Path | None:
+        if value is None:
+            return None
+        if isinstance(value, Path):
+            if not str(value).strip():
+                raise ValueError("model_path must not be blank.")
+            return value
+        if isinstance(value, str):
+            stripped = value.strip()
+            if not stripped:
+                raise ValueError("model_path must not be blank.")
+            return Path(stripped)
+        raise ValueError("model_path must be a non-empty path string.")
+
+    @field_validator("input_size", mode="before")
+    @classmethod
+    def _reject_non_int_input_size(cls, value: object) -> object:
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError("input_size must be a positive integer.")
+        return value
+
+    @field_validator("confidence_threshold", "iou_threshold", mode="before")
+    @classmethod
+    def _reject_bool_thresholds(cls, value: object) -> object:
+        if isinstance(value, bool):
+            raise ValueError("Must be a numeric value, not a boolean.")
+        return value
+
+    @field_validator("bird_class_ids", mode="before")
+    @classmethod
+    def _validate_bird_class_ids(cls, value: object) -> dict[int, str]:
+        return _validate_class_id_map(value, allow_empty=False)
+
+    @field_validator("veto_class_ids", mode="before")
+    @classmethod
+    def _validate_veto_class_ids(cls, value: object) -> dict[int, str]:
+        return _validate_class_id_map(value, allow_empty=True)
 
     @field_validator("bird_labels")
     @classmethod
     def _non_empty_labels(cls, labels: tuple[str, ...]) -> tuple[str, ...]:
         return _normalize_non_empty_labels(labels, "bird_labels")
+
+    @model_validator(mode="after")
+    def _validate_and_sync(self) -> DetectorConfig:
+        if set(self.bird_class_ids) & set(self.veto_class_ids):
+            raise ValueError("bird_class_ids and veto_class_ids must not share the same class ID.")
+        if "bird_class_ids" in self.model_fields_set and "bird_labels" not in self.model_fields_set:
+            synced_labels = tuple(dict.fromkeys(self.bird_class_ids.values()))
+            object.__setattr__(self, "bird_labels", synced_labels)
+        return self
 
 
 class SafetyVetoConfig(_StrictModel):
@@ -187,6 +266,18 @@ class AppConfig(_StrictModel):
     safety_veto: SafetyVetoConfig = Field(default_factory=SafetyVetoConfig)
     motion_gate: MotionGateConfig = Field(default_factory=MotionGateConfig)
 
+    @model_validator(mode="after")
+    def _sync_veto_labels_from_class_ids(self) -> AppConfig:
+        if (
+            "veto_class_ids" in self.detector.model_fields_set
+            and "veto_labels" not in self.safety_veto.model_fields_set
+            and self.detector.veto_class_ids
+        ):
+            synced_veto_labels = tuple(dict.fromkeys(self.detector.veto_class_ids.values()))
+            updated_veto = self.safety_veto.model_copy(update={"veto_labels": synced_veto_labels})
+            object.__setattr__(self, "safety_veto", updated_veto)
+        return self
+
     def with_veto_disabled(self) -> AppConfig:
         """Return a copy of this configuration with Safety Veto disabled."""
         return self.model_copy(
@@ -222,4 +313,14 @@ def load_config(path: Path) -> AppConfig:
         raise ValueError("Invalid YAML value in configuration.") from exc
     if not isinstance(parsed, dict):
         raise ValueError(f"Configuration file {path} must contain a YAML mapping at the root.")
-    return AppConfig.model_validate(parsed)
+    config = AppConfig.model_validate(parsed)
+    model_path = config.detector.model_path
+    if model_path is not None:
+        expanded = model_path.expanduser()
+        resolved = (
+            expanded if expanded.is_absolute() else (path.parent.resolve() / expanded).resolve()
+        )
+        config = config.model_copy(
+            update={"detector": config.detector.model_copy(update={"model_path": resolved})}
+        )
+    return config
