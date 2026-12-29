@@ -1,6 +1,7 @@
 import random
 from datetime import datetime, timedelta
 
+import numpy as np
 import pytest
 
 from anti_bird.adapters.dry_run_actuator import DryRunActuator
@@ -9,6 +10,7 @@ from anti_bird.config import (
     AppConfig,
     ConfirmedPresenceConfig,
     DetectorConfig,
+    MotionGateConfig,
     PointConfig,
     ProtectedZoneConfig,
     PulseConfig,
@@ -37,7 +39,13 @@ def _make_config(
     bird_labels: tuple[str, ...] = ("bird",),
     safety_veto_enabled: bool = True,
     veto_labels: tuple[str, ...] = ("person", "cat", "dog"),
+    motion_gate: MotionGateConfig | None = None,
 ) -> AppConfig:
+    # Existing policy tests emit identical blank frames spaced 1s apart, so default
+    # motion_gate to disabled here unless a test explicitly supplies MotionGateConfig.
+    effective_motion_gate = (
+        motion_gate if motion_gate is not None else MotionGateConfig(enabled=False)
+    )
     return AppConfig(
         protected_zone=ProtectedZoneConfig(
             vertices=tuple(PointConfig(x=x, y=y) for x, y in vertices)
@@ -61,6 +69,7 @@ def _make_config(
         ),
         detector=DetectorConfig(bird_labels=bird_labels),
         safety_veto=SafetyVetoConfig(enabled=safety_veto_enabled, veto_labels=veto_labels),
+        motion_gate=effective_motion_gate,
     )
 
 
@@ -862,4 +871,302 @@ def test_safety_veto_precedes_hourly_cap_without_altering_budget() -> None:
         DecisionKind.TRIGGERED: 2,
         DecisionKind.SAFETY_VETO: 1,
         DecisionKind.HOURLY_CAP_REACHED: 1,
+    }
+
+
+def test_motion_gate_default_runs_first_frame_and_skips_idle_frames() -> None:
+    base = datetime(2026, 12, 29, 10, 0, 0)
+    steps = [(base + timedelta(seconds=float(i)), float(i)) for i in range(5)]
+    blank = np.zeros((100, 100, 3), dtype=np.uint8)
+    clock = VirtualClock(start_wall=base, start_monotonic=0.0)
+    source = FakeFrameSource(clock, steps, images=[blank] * 5)
+    detector = ScriptedDetector({})
+    actuator = DryRunActuator()
+    # Explicitly construct AppConfig without motion_gate to prove default is enabled=True.
+    config = AppConfig(
+        protected_zone=ProtectedZoneConfig(
+            vertices=(
+                PointConfig(x=10.0, y=10.0),
+                PointConfig(x=90.0, y=10.0),
+                PointConfig(x=90.0, y=90.0),
+                PointConfig(x=10.0, y=90.0),
+            )
+        ),
+        confirmed_presence=ConfirmedPresenceConfig(min_detections=3, window_seconds=5.0),
+        active_window=ActiveWindowConfig.model_validate({"start": "06:00", "end": "19:00"}),
+        cooldown_seconds=60.0,
+        max_activations_per_hour=2,
+        pulse=PulseConfig(
+            min_on_seconds=3.0,
+            max_on_seconds=5.0,
+            min_off_seconds=3.0,
+            max_off_seconds=4.5,
+            min_segments=1,
+            max_segments=3,
+        ),
+    )
+
+    summary = DetectionPipeline(
+        config=config,
+        frame_source=source,
+        detector=detector,
+        actuator=actuator,
+        clock=clock,
+    ).run()
+
+    assert detector.called_sequences == [0]
+    assert summary.frames_processed == 5
+    assert summary.pulses_fired == 0
+    assert summary.decision_counts == {
+        DecisionKind.NO_BIRD: 1,
+        DecisionKind.SKIPPED_NO_MOTION: 4,
+    }
+
+
+def test_motion_gate_disabled_runs_detector_on_every_idle_frame() -> None:
+    base = datetime(2026, 12, 29, 10, 0, 0)
+    steps = [(base + timedelta(seconds=float(i)), float(i)) for i in range(4)]
+    blank = np.zeros((100, 100, 3), dtype=np.uint8)
+    clock = VirtualClock(start_wall=base, start_monotonic=0.0)
+    source = FakeFrameSource(clock, steps, images=[blank] * 4)
+    detector = ScriptedDetector({})
+    actuator = DryRunActuator()
+
+    summary = DetectionPipeline(
+        config=_make_config(motion_gate=MotionGateConfig(enabled=False)),
+        frame_source=source,
+        detector=detector,
+        actuator=actuator,
+        clock=clock,
+    ).run()
+
+    assert detector.called_sequences == [0, 1, 2, 3]
+    assert summary.frames_processed == 4
+    assert summary.decision_counts == {DecisionKind.NO_BIRD: 4}
+
+
+def test_motion_gate_triggers_inside_zone_and_ignores_motion_outside_zone() -> None:
+    # Protected Zone covers x in [20, 39], y in [20, 39] (400 pixels) inside a 100x100 frame.
+    zone = ((20.0, 20.0), (39.0, 20.0), (39.0, 39.0), (20.0, 39.0))
+    base = datetime(2026, 12, 29, 10, 0, 0)
+    steps = [(base + timedelta(seconds=float(i)), float(i)) for i in range(4)]
+
+    frame0 = np.zeros((100, 100, 3), dtype=np.uint8)
+    # Huge movement strictly outside the Protected Zone
+    frame1 = frame0.copy()
+    frame1[60:95, 60:95, :] = 255
+    # Movement strictly inside the Protected Zone (100 pixels inside 20x20 zone)
+    frame2 = frame1.copy()
+    frame2[25:35, 25:35, :] = 255
+    # Motion stops (identical to frame2) -> must skip immediately
+    frame3 = frame2.copy()
+
+    clock = VirtualClock(start_wall=base, start_monotonic=0.0)
+    source = FakeFrameSource(clock, steps, images=[frame0, frame1, frame2, frame3])
+    detector = ScriptedDetector({})
+    actuator = DryRunActuator()
+
+    summary = DetectionPipeline(
+        config=_make_config(
+            vertices=zone,
+            motion_gate=MotionGateConfig(
+                enabled=True,
+                diff_threshold=20.0,
+                min_changed_ratio=0.05,
+                heartbeat_seconds=10.0,
+                blur_kernel_size=5,
+            ),
+        ),
+        frame_source=source,
+        detector=detector,
+        actuator=actuator,
+        clock=clock,
+    ).run()
+
+    assert detector.called_sequences == [0, 2]
+    assert summary.frames_processed == 4
+    assert summary.decision_counts == {
+        DecisionKind.NO_BIRD: 2,
+        DecisionKind.SKIPPED_NO_MOTION: 2,
+    }
+
+
+def test_motion_gate_enforces_exact_changed_ratio_and_diff_threshold_boundaries() -> None:
+    # 10x10 frame where Protected Zone covers all 100 pixels (inclusive [0..9, 0..9]).
+    zone = ((0.0, 0.0), (9.0, 0.0), (9.0, 9.0), (0.0, 9.0))
+    base = datetime(2026, 12, 29, 10, 0, 0)
+    steps = [(base + timedelta(seconds=float(i)), float(i)) for i in range(4)]
+
+    frame0 = np.zeros((10, 10), dtype=np.uint8)
+    # Frame 1: 10 pixels changed by 19 (< diff_threshold=20.0) -> skip
+    frame1 = frame0.copy()
+    frame1[0, :10] = 19
+    # Frame 2: 9 pixels changed by 20 relative to frame1 (9/100 = 0.09 < 0.10) -> skip
+    frame2 = frame1.copy()
+    frame2[0, :9] = 39
+    # Frame 3: 10 pixels changed by 20 vs frame2 (10/100 = 0.10 == min_changed_ratio) -> run
+    frame3 = frame2.copy()
+    frame3[1, :10] = 20
+
+    clock = VirtualClock(start_wall=base, start_monotonic=0.0)
+    source = FakeFrameSource(clock, steps, images=[frame0, frame1, frame2, frame3])
+    detector = ScriptedDetector({})
+    actuator = DryRunActuator()
+
+    summary = DetectionPipeline(
+        config=_make_config(
+            vertices=zone,
+            motion_gate=MotionGateConfig(
+                enabled=True,
+                diff_threshold=20.0,
+                min_changed_ratio=0.10,
+                heartbeat_seconds=10.0,
+                blur_kernel_size=1,
+            ),
+        ),
+        frame_source=source,
+        detector=detector,
+        actuator=actuator,
+        clock=clock,
+    ).run()
+
+    assert detector.called_sequences == [0, 3]
+    assert summary.frames_processed == 4
+    assert summary.decision_counts == {
+        DecisionKind.NO_BIRD: 2,
+        DecisionKind.SKIPPED_NO_MOTION: 2,
+    }
+
+
+def test_motion_gate_heartbeat_boundary_confirms_motionless_perched_bird() -> None:
+    base = datetime(2026, 12, 29, 10, 0, 0)
+    timestamps = (0.0, 9.9, 10.0, 19.9, 20.0)
+    steps = [(base + timedelta(seconds=t), t) for t in timestamps]
+    blank = np.zeros((100, 100, 3), dtype=np.uint8)
+    clock = VirtualClock(start_wall=base, start_monotonic=0.0)
+    source = FakeFrameSource(clock, steps, images=[blank] * len(steps))
+    bird = _detection_at(50.0, 50.0)
+    detector = ScriptedDetector({i: (bird,) for i in range(len(steps))})
+    actuator = DryRunActuator()
+
+    summary = DetectionPipeline(
+        config=_make_config(
+            min_detections=3,
+            window_seconds=30.0,
+            motion_gate=MotionGateConfig(enabled=True, heartbeat_seconds=10.0),
+        ),
+        frame_source=source,
+        detector=detector,
+        actuator=actuator,
+        clock=clock,
+        rng=random.Random(23),
+    ).run()
+
+    assert detector.called_sequences == [0, 2, 4]
+    assert summary.frames_processed == 5
+    assert summary.pulses_fired == 1
+    assert summary.decision_counts == {
+        DecisionKind.SKIPPED_NO_MOTION: 2,
+        DecisionKind.UNCONFIRMED_PRESENCE: 2,
+        DecisionKind.TRIGGERED: 1,
+    }
+
+
+def test_motion_gate_motion_resets_heartbeat_timer() -> None:
+    zone = ((20.0, 20.0), (49.0, 20.0), (49.0, 49.0), (20.0, 49.0))
+    base = datetime(2026, 12, 29, 10, 0, 0)
+    timestamps = (0.0, 5.0, 10.0, 14.9, 15.0)
+    steps = [(base + timedelta(seconds=t), t) for t in timestamps]
+    idle = np.zeros((100, 100, 3), dtype=np.uint8)
+    moved = idle.copy()
+    moved[25:45, 25:45, :] = 255
+    images = [idle, moved, moved, moved, moved]
+    clock = VirtualClock(start_wall=base, start_monotonic=0.0)
+    source = FakeFrameSource(clock, steps, images=images)
+    detector = ScriptedDetector({})
+    actuator = DryRunActuator()
+
+    summary = DetectionPipeline(
+        config=_make_config(
+            vertices=zone,
+            motion_gate=MotionGateConfig(enabled=True, heartbeat_seconds=10.0),
+        ),
+        frame_source=source,
+        detector=detector,
+        actuator=actuator,
+        clock=clock,
+    ).run()
+
+    assert detector.called_sequences == [0, 1, 4]
+    assert summary.frames_processed == 5
+    assert summary.decision_counts == {
+        DecisionKind.NO_BIRD: 3,
+        DecisionKind.SKIPPED_NO_MOTION: 2,
+    }
+
+
+def test_motion_gate_rebuilds_mask_and_runs_detector_on_resolution_change() -> None:
+    zone = ((10.0, 10.0), (40.0, 10.0), (40.0, 40.0), (10.0, 40.0))
+    base = datetime(2026, 12, 29, 10, 0, 0)
+    steps = [(base + timedelta(seconds=float(i)), float(i)) for i in range(4)]
+    small = np.zeros((50, 50, 3), dtype=np.uint8)
+    large = np.zeros((80, 80, 3), dtype=np.uint8)
+    large_moved = large.copy()
+    large_moved[15:35, 15:35, :] = 255
+    clock = VirtualClock(start_wall=base, start_monotonic=0.0)
+    source = FakeFrameSource(clock, steps, images=[small, large, large, large_moved])
+    detector = ScriptedDetector({})
+    actuator = DryRunActuator()
+
+    summary = DetectionPipeline(
+        config=_make_config(
+            vertices=zone,
+            motion_gate=MotionGateConfig(enabled=True, heartbeat_seconds=10.0),
+        ),
+        frame_source=source,
+        detector=detector,
+        actuator=actuator,
+        clock=clock,
+    ).run()
+
+    # Frame 0 runs (initial), frame 1 runs (shape changed), frame 2 skips (idle),
+    # frame 3 runs (motion inside rebuilt zone mask).
+    assert detector.called_sequences == [0, 1, 3]
+    assert summary.frames_processed == 4
+    assert summary.decision_counts == {
+        DecisionKind.NO_BIRD: 3,
+        DecisionKind.SKIPPED_NO_MOTION: 1,
+    }
+
+
+def test_motion_gate_handles_out_of_bounds_zone_without_division_by_zero() -> None:
+    # Entire Protected Zone lies outside the 50x50 frame -> zero zone pixels.
+    outside_zone = ((200.0, 200.0), (300.0, 200.0), (300.0, 300.0))
+    base = datetime(2026, 12, 29, 10, 0, 0)
+    timestamps = (0.0, 1.0, 10.0)
+    steps = [(base + timedelta(seconds=t), t) for t in timestamps]
+    frame0 = np.zeros((50, 50, 3), dtype=np.uint8)
+    frame1 = np.full((50, 50, 3), 255, dtype=np.uint8)
+    frame2 = frame1.copy()
+    clock = VirtualClock(start_wall=base, start_monotonic=0.0)
+    source = FakeFrameSource(clock, steps, images=[frame0, frame1, frame2])
+    detector = ScriptedDetector({})
+    actuator = DryRunActuator()
+
+    summary = DetectionPipeline(
+        config=_make_config(
+            vertices=outside_zone,
+            motion_gate=MotionGateConfig(enabled=True, heartbeat_seconds=10.0),
+        ),
+        frame_source=source,
+        detector=detector,
+        actuator=actuator,
+        clock=clock,
+    ).run()
+
+    assert detector.called_sequences == [0, 2]
+    assert summary.frames_processed == 3
+    assert summary.decision_counts == {
+        DecisionKind.NO_BIRD: 2,
+        DecisionKind.SKIPPED_NO_MOTION: 1,
     }

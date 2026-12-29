@@ -145,8 +145,9 @@ class DeterrencePulse:
 
 
 class DecisionKind(StrEnum):
-    """Outcome categories produced by the trigger policy for a frame."""
+    """Outcome categories produced by the pipeline and trigger policy for a frame."""
 
+    SKIPPED_NO_MOTION = "skipped_no_motion"
     NO_BIRD = "no_bird"
     OUTSIDE_ACTIVE_WINDOW = "outside_active_window"
     UNCONFIRMED_PRESENCE = "unconfirmed_presence"

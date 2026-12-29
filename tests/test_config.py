@@ -93,6 +93,11 @@ pulse:
     assert config.detector.bird_labels == ("bird",)
     assert config.safety_veto.enabled is True
     assert config.safety_veto.veto_labels == ("person", "cat", "dog")
+    assert config.motion_gate.enabled is True
+    assert config.motion_gate.diff_threshold == 20.0
+    assert config.motion_gate.min_changed_ratio == 0.01
+    assert config.motion_gate.heartbeat_seconds == 10.0
+    assert config.motion_gate.blur_kernel_size == 5
 
 
 @pytest.mark.parametrize(
@@ -409,3 +414,98 @@ def test_load_config_strips_whitespace_from_labels(tmp_path: Path) -> None:
 
     assert config.detector.bird_labels == ("bird", "pigeon")
     assert config.safety_veto.veto_labels == ("person", "cat", "dog")
+
+
+def test_load_config_parses_motion_gate_overrides(tmp_path: Path) -> None:
+    raw = _valid_raw_config()
+    raw["motion_gate"] = {
+        "enabled": False,
+        "diff_threshold": 35.5,
+        "min_changed_ratio": 0.05,
+        "heartbeat_seconds": 15.0,
+        "blur_kernel_size": 1,
+    }
+    config_file = _write_yaml(tmp_path / "motion.yaml", raw)
+
+    config = load_config(config_file)
+
+    assert config.motion_gate.enabled is False
+    assert config.motion_gate.diff_threshold == 35.5
+    assert config.motion_gate.min_changed_ratio == 0.05
+    assert config.motion_gate.heartbeat_seconds == 15.0
+    assert config.motion_gate.blur_kernel_size == 1
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("diff_threshold", 0.0),
+        ("diff_threshold", -5.0),
+        ("diff_threshold", 255.1),
+        ("diff_threshold", float("inf")),
+        ("diff_threshold", float("nan")),
+        ("min_changed_ratio", 0.0),
+        ("min_changed_ratio", -0.1),
+        ("min_changed_ratio", 1.1),
+        ("min_changed_ratio", float("inf")),
+        ("min_changed_ratio", float("nan")),
+        ("heartbeat_seconds", 0.0),
+        ("heartbeat_seconds", -1.0),
+        ("heartbeat_seconds", float("inf")),
+        ("heartbeat_seconds", float("nan")),
+        ("blur_kernel_size", 0),
+        ("blur_kernel_size", -3),
+        ("blur_kernel_size", 2),
+        ("blur_kernel_size", 4),
+        ("blur_kernel_size", True),
+        ("blur_kernel_size", False),
+    ],
+)
+def test_load_config_rejects_invalid_motion_gate_fields(
+    tmp_path: Path,
+    field: str,
+    value: Any,
+) -> None:
+    raw = _valid_raw_config()
+    raw["motion_gate"] = {field: value}
+    config_file = _write_yaml(tmp_path / "bad_motion.yaml", raw)
+
+    with pytest.raises(ValidationError) as exc_info:
+        load_config(config_file)
+
+    assert f"motion_gate.{field}" in format_validation_error(exc_info.value)
+
+
+def test_load_config_rejects_unknown_motion_gate_keys_and_redacts_bad_kernel(
+    tmp_path: Path,
+) -> None:
+    raw_unknown = _valid_raw_config()
+    raw_unknown["motion_gate"] = {"enabled": True, "tapo_password": "secret"}
+    unknown_file = _write_yaml(tmp_path / "bad_motion_key.yaml", raw_unknown)
+    with pytest.raises(ValidationError, match="tapo_password"):
+        load_config(unknown_file)
+
+    raw_bad = _valid_raw_config()
+    raw_bad["motion_gate"] = {"blur_kernel_size": "super-secret-value"}
+    bad_file = _write_yaml(tmp_path / "bad_motion_secret.yaml", raw_bad)
+    with pytest.raises(ValidationError) as exc_info:
+        load_config(bad_file)
+    formatted = format_validation_error(exc_info.value)
+    assert "motion_gate.blur_kernel_size" in formatted
+    assert "super-secret-value" not in formatted
+
+
+def test_load_config_accepts_motion_gate_exact_upper_bounds(tmp_path: Path) -> None:
+    raw = _valid_raw_config()
+    raw["motion_gate"] = {
+        "diff_threshold": 255.0,
+        "min_changed_ratio": 1.0,
+        "blur_kernel_size": 3,
+    }
+    config_file = _write_yaml(tmp_path / "motion_bounds.yaml", raw)
+
+    config = load_config(config_file)
+
+    assert config.motion_gate.diff_threshold == 255.0
+    assert config.motion_gate.min_changed_ratio == 1.0
+    assert config.motion_gate.blur_kernel_size == 3

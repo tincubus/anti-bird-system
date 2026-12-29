@@ -77,7 +77,8 @@ def test_cli_replay_processes_image_directory_and_prints_summary(tmp_path: Path)
     assert "Frames processed: 3" in result.output
     assert "Pulses fired: 0" in result.output
     assert "dry-run" in result.output
-    assert "no_bird: 3" in result.output
+    assert "skipped_no_motion: 2" in result.output
+    assert "no_bird: 1" in result.output
 
 
 def test_cli_replay_processes_synthetic_video(tmp_path: Path) -> None:
@@ -316,7 +317,10 @@ def test_cli_replay_safety_veto_and_no_veto_flag(
     for index in range(3):
         _write_solid_image(media_dir / f"frame_{index}.png", 20 + index)
 
-    yaml_content = _VALID_CONFIG_YAML + "safety_veto:\n  enabled: true\n"
+    yaml_content = (
+        _VALID_CONFIG_YAML
+        + "safety_veto:\n  enabled: true\nmotion_gate:\n  enabled: false\n"
+    )
     config_file = _write_config(tmp_path, yaml_content)
     bird = Detection(
         label="bird",
@@ -371,7 +375,8 @@ def test_cli_replay_safety_veto_and_no_veto_flag(
 
     disabled_config = _write_config(
         tmp_path,
-        _VALID_CONFIG_YAML + "safety_veto:\n  enabled: false\n",
+        _VALID_CONFIG_YAML
+        + "safety_veto:\n  enabled: false\nmotion_gate:\n  enabled: false\n",
     )
     disabled_run = runner.invoke(
         app,
