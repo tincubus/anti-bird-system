@@ -257,6 +257,46 @@ class MotionGateConfig(_StrictModel):
         return value
 
 
+class ActuatorConfig(_StrictModel):
+    """Local-LAN Deterrent actuator configuration (non-secret settings only)."""
+
+    tapo_host: str | None = None
+    min_segment_seconds: float = Field(default=3.0, ge=3.0, allow_inf_nan=False)
+    hard_max_on_seconds: float = Field(default=15.0, gt=0.0, allow_inf_nan=False)
+
+    @field_validator("tapo_host", mode="before")
+    @classmethod
+    def _validate_tapo_host(cls, value: object) -> str | None:
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise ValueError("tapo_host must be a hostname or IP address string.")
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("tapo_host must not be blank.")
+        if (
+            "://" in stripped
+            or any(ch in stripped for ch in "@/?#")
+            or any(ch.isspace() for ch in stripped)
+        ):
+            raise ValueError(
+                "tapo_host must be a bare IP address or hostname without credentials, "
+                "URL scheme, or path."
+            )
+        return stripped
+
+    @field_validator("min_segment_seconds", "hard_max_on_seconds", mode="before")
+    @classmethod
+    def _reject_bool_durations(cls, value: object) -> object:
+        return _reject_bool_numeric(value)
+
+    @model_validator(mode="after")
+    def _check_duration_bounds(self) -> ActuatorConfig:
+        if self.hard_max_on_seconds < self.min_segment_seconds:
+            raise ValueError("hard_max_on_seconds must be >= min_segment_seconds.")
+        return self
+
+
 class AppConfig(_StrictModel):
     """Top-level validated application configuration."""
 
@@ -269,6 +309,7 @@ class AppConfig(_StrictModel):
     detector: DetectorConfig = Field(default_factory=DetectorConfig)
     safety_veto: SafetyVetoConfig = Field(default_factory=SafetyVetoConfig)
     motion_gate: MotionGateConfig = Field(default_factory=MotionGateConfig)
+    actuator: ActuatorConfig = Field(default_factory=ActuatorConfig)
 
     @model_validator(mode="after")
     def _sync_and_validate_detector_labels(self) -> AppConfig:

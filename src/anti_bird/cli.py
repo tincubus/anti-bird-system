@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Iterator
 from datetime import datetime
 from pathlib import Path
@@ -14,10 +15,16 @@ from anti_bird.adapters.dry_run_actuator import DryRunActuator
 from anti_bird.adapters.local_media_source import LocalMediaSource
 from anti_bird.adapters.onnx_detector import OnnxYoloDetector
 from anti_bird.adapters.stub_detector import StubDetector
+from anti_bird.adapters.tapo_actuator import (
+    ActuatorError,
+    SignalInterruptedError,
+    TapoDeterrentActuator,
+)
 from anti_bird.config import AppConfig, format_validation_error, format_yaml_error, load_config
-from anti_bird.domain import DecisionKind, Frame
+from anti_bird.domain import DecisionKind, DeterrencePulse, Frame, PulseSegment
 from anti_bird.pipeline import DetectionPipeline
-from anti_bird.ports import FrameSource, ObjectDetector
+from anti_bird.ports import DeterrentActuator, FrameSource, ObjectDetector
+from anti_bird.secrets import TapoCredentials, load_tapo_credentials
 
 app = typer.Typer(
     name="anti-bird",
@@ -31,6 +38,17 @@ def _build_detector(config: AppConfig) -> ObjectDetector:
     if config.detector.model_path is not None:
         return OnnxYoloDetector(config.detector)
     return StubDetector()
+
+
+def _build_tapo_actuator(config: AppConfig, credentials: TapoCredentials) -> DeterrentActuator:
+    """Build the configured Tapo DeterrentActuator seam."""
+    if config.actuator.tapo_host is None:
+        raise ValueError("actuator.tapo_host must be configured.")
+    return TapoDeterrentActuator(
+        host=config.actuator.tapo_host,
+        credentials=credentials,
+        config=config.actuator,
+    )
 
 
 @app.callback()
@@ -150,6 +168,88 @@ def replay(
         count = summary.decision_counts.get(kind, 0)
         if count > 0:
             typer.echo(f"  {kind.value}: {count}")
+
+
+@app.command(name="test-deterrent")
+def test_deterrent(
+    config: Path = typer.Option(  # noqa: B008
+        ...,
+        "--config",
+        "-c",
+        help="Path to validated YAML configuration file.",
+    ),
+    env_file: Path | None = typer.Option(  # noqa: B008
+        None,
+        "--env-file",
+        help="Optional path to a .env file providing TAPO_USERNAME and TAPO_PASSWORD.",
+    ),
+    on_seconds: float | None = typer.Option(
+        None,
+        "--on-seconds",
+        help="Override ON segment duration in seconds (bounded to relay-safe and hard max-ON).",
+    ),
+) -> None:
+    """Fire a single bounded Deterrence Pulse on the configured Tapo smart plug."""
+    try:
+        app_config = load_config(config)
+    except ValidationError as exc:
+        typer.echo(f"Error: Invalid configuration: {format_validation_error(exc)}", err=True)
+        raise typer.Exit(code=1) from exc
+    except yaml.YAMLError as exc:
+        typer.echo(f"Error: {format_yaml_error(exc)}", err=True)
+        raise typer.Exit(code=1) from exc
+    except (OSError, ValueError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    host = app_config.actuator.tapo_host
+    if host is None:
+        typer.echo(
+            "Error: actuator.tapo_host must be configured in YAML before running test-deterrent.",
+            err=True,
+        )
+        raise typer.Exit(code=1)
+
+    min_seg = max(3.0, app_config.actuator.min_segment_seconds)
+    max_on = app_config.actuator.hard_max_on_seconds
+    if on_seconds is not None:
+        if not math.isfinite(on_seconds) or on_seconds < min_seg or on_seconds > max_on:
+            typer.echo(
+                f"Error: --on-seconds must be a finite number between {min_seg} and {max_on}.",
+                err=True,
+            )
+            raise typer.Exit(code=1)
+        resolved_on = on_seconds
+    else:
+        resolved_on = min(max(app_config.pulse.min_on_seconds, min_seg), max_on)
+
+    resolved_off = max(app_config.pulse.min_off_seconds, min_seg)
+    pulse = DeterrencePulse(
+        segments=(PulseSegment(on_seconds=resolved_on, off_seconds=resolved_off),),
+        reason="cli_test_deterrent",
+    )
+
+    try:
+        credentials = load_tapo_credentials(env_file=env_file)
+    except (OSError, ValueError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    actuator = _build_tapo_actuator(app_config, credentials)
+    try:
+        actuator.startup_safe_off()
+        actuator.fire(pulse)
+    except SignalInterruptedError as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=128 + exc.signum) from exc
+    except ActuatorError as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    finally:
+        actuator.shutdown_off()
+
+    typer.echo(f"Deterrence Pulse completed on Tapo plug {host}.")
+    typer.echo(f"Segment: ON {resolved_on:.1f}s / OFF {resolved_off:.1f}s")
 
 
 def main() -> None:

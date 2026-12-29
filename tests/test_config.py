@@ -775,3 +775,95 @@ def test_load_config_resolves_tilde_and_symlink_model_paths(
     raw_link["detector"] = {"model_path": str(link_model)}
     link_cfg = load_config(_write_yaml(tmp_path / "link.yaml", raw_link))
     assert link_cfg.detector.model_path == real_model.resolve()
+
+
+def test_load_config_actuator_defaults_and_valid_values(tmp_path: Path) -> None:
+    default_cfg = load_config(_write_yaml(tmp_path / "default.yaml", _valid_raw_config()))
+    assert default_cfg.actuator.tapo_host is None
+    assert default_cfg.actuator.min_segment_seconds == 3.0
+    assert default_cfg.actuator.hard_max_on_seconds == 15.0
+
+    raw = _valid_raw_config()
+    raw["actuator"] = {
+        "tapo_host": "  192.168.1.50  ",
+        "min_segment_seconds": 4.0,
+        "hard_max_on_seconds": 12.0,
+    }
+    configured = load_config(_write_yaml(tmp_path / "configured.yaml", raw))
+    assert configured.actuator.tapo_host == "192.168.1.50"
+    assert configured.actuator.min_segment_seconds == 4.0
+    assert configured.actuator.hard_max_on_seconds == 12.0
+
+
+@pytest.mark.parametrize(
+    "bad_host",
+    [
+        "",
+        "   ",
+        "http://192.168.1.50",
+        "https://user:supersecret@192.168.1.50",
+        "user:supersecret@192.168.1.50",
+        "192.168.1.50/relay",
+        "192.168.1.50?pass=supersecret",
+        "192.168.1.50#supersecret",
+        "192.168.1.50 extra",
+        12345,
+        True,
+    ],
+)
+def test_load_config_rejects_invalid_or_secret_bearing_tapo_host_without_leaking(
+    tmp_path: Path, bad_host: object
+) -> None:
+    raw = _valid_raw_config()
+    raw["actuator"] = {"tapo_host": bad_host}
+    config_file = _write_yaml(tmp_path / "bad_host.yaml", raw)
+
+    with pytest.raises(ValidationError) as exc_info:
+        load_config(config_file)
+
+    formatted = format_validation_error(exc_info.value)
+    assert "actuator.tapo_host" in formatted
+    assert "supersecret" not in formatted
+
+
+@pytest.mark.parametrize(
+    "actuator_override",
+    [
+        {"min_segment_seconds": 2.9},
+        {"min_segment_seconds": True},
+        {"min_segment_seconds": float("nan")},
+        {"min_segment_seconds": float("inf")},
+        {"hard_max_on_seconds": 0.0},
+        {"hard_max_on_seconds": 2.0},
+        {"min_segment_seconds": 5.0, "hard_max_on_seconds": 4.0},
+        {"hard_max_on_seconds": False},
+        {"hard_max_on_seconds": float("nan")},
+        {"hard_max_on_seconds": float("inf")},
+    ],
+)
+def test_load_config_rejects_invalid_actuator_durations(
+    tmp_path: Path, actuator_override: dict[str, Any]
+) -> None:
+    raw = _valid_raw_config()
+    raw["actuator"] = actuator_override
+    config_file = _write_yaml(tmp_path / "bad_dur.yaml", raw)
+
+    with pytest.raises(ValidationError):
+        load_config(config_file)
+
+
+@pytest.mark.parametrize("secret_key", ["tapo_username", "tapo_password", "username", "password"])
+def test_load_config_rejects_credentials_in_actuator_yaml_without_leaking(
+    tmp_path: Path, secret_key: str
+) -> None:
+    secret_value = "yaml-leaked-secret-xyz"
+    raw = _valid_raw_config()
+    raw["actuator"] = {"tapo_host": "192.168.1.50", secret_key: secret_value}
+    config_file = _write_yaml(tmp_path / "secret_yaml.yaml", raw)
+
+    with pytest.raises(ValidationError) as exc_info:
+        load_config(config_file)
+
+    formatted = format_validation_error(exc_info.value)
+    assert f"actuator.{secret_key}" in formatted
+    assert secret_value not in formatted

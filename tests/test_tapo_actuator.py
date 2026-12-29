@@ -1,0 +1,527 @@
+from __future__ import annotations
+
+import kasa
+import pytest
+from kasa import AuthenticationError, Credentials, Device, KasaException
+
+from anti_bird.adapters.tapo_actuator import (
+    ActuatorAuthError,
+    ActuatorConnectionError,
+    AsyncTapoActuator,
+    TapoDeviceProtocol,
+    connect_tapo_device,
+)
+from anti_bird.config import ActuatorConfig
+from anti_bird.secrets import TapoCredentials
+
+
+class FakeTapoDevice:
+    """In-memory stand-in matching python-kasa 0.13.0 Device async methods."""
+
+    def __init__(
+        self,
+        *,
+        on_update: Exception | None = None,
+        on_turn_on: Exception | None = None,
+        on_turn_off: Exception | None = None,
+        on_disconnect: Exception | None = None,
+    ) -> None:
+        self.events: list[str] = []
+        self.is_on: bool = False
+        self._on_update = on_update
+        self._on_turn_on = on_turn_on
+        self._on_turn_off = on_turn_off
+        self._on_disconnect = on_disconnect
+
+    async def update(self) -> None:
+        self.events.append("update")
+        if self._on_update is not None:
+            raise self._on_update
+
+    async def turn_on(self) -> dict[str, object]:
+        self.events.append("turn_on")
+        if self._on_turn_on is not None:
+            raise self._on_turn_on
+        self.is_on = True
+        return {}
+
+    async def turn_off(self) -> dict[str, object]:
+        self.events.append("turn_off")
+        if self._on_turn_off is not None:
+            raise self._on_turn_off
+        self.is_on = False
+        return {}
+
+    async def disconnect(self) -> None:
+        self.events.append("disconnect")
+        if self._on_disconnect is not None:
+            raise self._on_disconnect
+
+
+def _make_credentials(password: str = "secret-tapo-pass") -> TapoCredentials:
+    return TapoCredentials(username="user@example.com", password=password)
+
+
+@pytest.mark.asyncio
+async def test_startup_safe_off_connects_once_and_turns_plug_off() -> None:
+    device = FakeTapoDevice()
+    device.is_on = True
+    factory_calls: list[tuple[str, TapoCredentials]] = []
+
+    async def fake_factory(host: str, creds: TapoCredentials) -> TapoDeviceProtocol:
+        factory_calls.append((host, creds))
+        return device
+
+    creds = _make_credentials()
+    config = ActuatorConfig(tapo_host="192.168.1.50")
+    actuator = AsyncTapoActuator(
+        host="192.168.1.50",
+        credentials=creds,
+        config=config,
+        device_factory=fake_factory,
+    )
+
+    await actuator.startup_safe_off()
+    await actuator.startup_safe_off()
+    await actuator.shutdown_off()
+
+    assert factory_calls == [("192.168.1.50", creds)]
+    assert device.events == ["turn_off", "turn_off", "turn_off", "disconnect"]
+    assert device.is_on is False
+
+
+@pytest.mark.asyncio
+async def test_shutdown_off_is_safe_when_never_connected_and_disconnects_if_turn_off_fails() -> (
+    None
+):
+    device = FakeTapoDevice(on_turn_off=KasaException("network drop"))
+    unconnected = AsyncTapoActuator(
+        host="192.168.1.50",
+        credentials=_make_credentials(),
+        config=ActuatorConfig(tapo_host="192.168.1.50"),
+        device_factory=lambda _h, _c: _return_device(device),
+    )
+    await unconnected.shutdown_off()
+    assert device.events == []
+
+    connected = AsyncTapoActuator(
+        host="192.168.1.50",
+        credentials=_make_credentials(),
+        config=ActuatorConfig(tapo_host="192.168.1.50"),
+        device_factory=lambda _h, _c: _return_device(device),
+    )
+    with pytest.raises(ActuatorConnectionError):
+        await connected.startup_safe_off()
+    await connected.shutdown_off()
+    assert device.events == ["turn_off", "turn_off", "disconnect"]
+
+
+async def _return_device(device: FakeTapoDevice) -> TapoDeviceProtocol:
+    return device
+
+
+@pytest.mark.asyncio
+async def test_connect_tapo_device_discovers_updates_and_sanitizes_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    secret = "ultra-secret-tapo-pw"
+    captured: list[tuple[str, Credentials | None]] = []
+    ok_device = FakeTapoDevice()
+
+    async def discover_ok(
+        host: str, *, credentials: Credentials | None = None, **kwargs: object
+    ) -> FakeTapoDevice:
+        captured.append((host, credentials))
+        return ok_device
+
+    monkeypatch.setattr(kasa.Discover, "discover_single", discover_ok)
+    connected = await connect_tapo_device("192.168.1.50", _make_credentials(secret))
+    assert connected is ok_device
+    assert ok_device.events == ["update"]
+    assert captured[0][0] == "192.168.1.50"
+    assert isinstance(captured[0][1], Credentials)
+    assert captured[0][1].username == "user@example.com"
+    assert captured[0][1].password == secret
+
+    # Auth failure during update disconnects device and never leaks password
+    auth_device = FakeTapoDevice(on_update=AuthenticationError(f"bad login {secret}"))
+
+    async def discover_auth_fail(
+        host: str, *, credentials: Credentials | None = None, **kwargs: object
+    ) -> FakeTapoDevice:
+        return auth_device
+
+    monkeypatch.setattr(kasa.Discover, "discover_single", discover_auth_fail)
+    with pytest.raises(ActuatorAuthError) as auth_exc:
+        await connect_tapo_device("192.168.1.50", _make_credentials(secret))
+    assert secret not in str(auth_exc.value)
+    assert auth_device.events == ["update", "disconnect"]
+
+    # Discovery returning None raises sanitized ActuatorConnectionError
+    async def discover_none(
+        host: str, *, credentials: Credentials | None = None, **kwargs: object
+    ) -> Device | None:
+        return None
+
+    monkeypatch.setattr(kasa.Discover, "discover_single", discover_none)
+    with pytest.raises(ActuatorConnectionError) as none_exc:
+        await connect_tapo_device("192.168.1.50", _make_credentials(secret))
+    assert secret not in str(none_exc.value)
+
+    # Generic KasaException during discovery never leaks raw message/secret
+    async def discover_error(
+        host: str, *, credentials: Credentials | None = None, **kwargs: object
+    ) -> Device | None:
+        raise KasaException(f"failed with {secret}")
+
+    monkeypatch.setattr(kasa.Discover, "discover_single", discover_error)
+    with pytest.raises(ActuatorConnectionError) as conn_exc:
+        await connect_tapo_device("192.168.1.50", _make_credentials(secret))
+    assert secret not in str(conn_exc.value)
+
+
+@pytest.mark.asyncio
+async def test_fire_clamps_segments_to_relay_safe_bounds_and_hard_max_on() -> None:
+    from anti_bird.adapters.tapo_actuator import enforce_relay_safe_pulse
+    from anti_bird.domain import DeterrencePulse, PulseSegment
+
+    config = ActuatorConfig(
+        tapo_host="192.168.1.50",
+        min_segment_seconds=3.0,
+        hard_max_on_seconds=6.0,
+    )
+    pulse = DeterrencePulse(
+        segments=(
+            PulseSegment(on_seconds=0.5, off_seconds=0.0),
+            PulseSegment(on_seconds=30.0, off_seconds=1.0),
+        ),
+        reason="confirmed_bird",
+    )
+
+    clamped = enforce_relay_safe_pulse(pulse, config)
+    assert clamped == (
+        PulseSegment(on_seconds=3.0, off_seconds=3.0),
+        PulseSegment(on_seconds=6.0, off_seconds=3.0),
+    )
+
+    now = 0.0
+    sleeps: list[float] = []
+    timeline: list[tuple[str, float]] = []
+
+    class RecordingDevice(FakeTapoDevice):
+        async def turn_on(self) -> dict[str, object]:
+            timeline.append(("turn_on", now))
+            return await super().turn_on()
+
+        async def turn_off(self) -> dict[str, object]:
+            timeline.append(("turn_off", now))
+            return await super().turn_off()
+
+    rec_device = RecordingDevice()
+
+    async def fake_sleep(seconds: float) -> None:
+        nonlocal now
+        sleeps.append(seconds)
+        now += seconds
+
+    actuator = AsyncTapoActuator(
+        host="192.168.1.50",
+        credentials=_make_credentials(),
+        config=config,
+        device_factory=lambda _h, _c: _return_device(rec_device),
+        sleep=fake_sleep,
+        clock=lambda: now,
+    )
+
+    await actuator.startup_safe_off()
+    now += 10.0
+    await actuator.fire(pulse)
+
+    assert sleeps == [3.0, 3.0, 6.0, 3.0]
+    assert timeline == [
+        ("turn_off", 0.0),
+        ("turn_on", 10.0),
+        ("turn_off", 13.0),
+        ("turn_on", 16.0),
+        ("turn_off", 22.0),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_fire_waits_remaining_off_cooldown_across_back_to_back_calls() -> None:
+    from anti_bird.domain import DeterrencePulse, PulseSegment
+
+    config = ActuatorConfig(
+        tapo_host="192.168.1.50",
+        min_segment_seconds=3.0,
+        hard_max_on_seconds=10.0,
+    )
+    now = 0.0
+    sleeps: list[float] = []
+    timeline: list[tuple[str, float]] = []
+
+    class RecordingDevice(FakeTapoDevice):
+        async def turn_on(self) -> dict[str, object]:
+            timeline.append(("turn_on", now))
+            return await super().turn_on()
+
+        async def turn_off(self) -> dict[str, object]:
+            timeline.append(("turn_off", now))
+            return await super().turn_off()
+
+    rec_device = RecordingDevice()
+
+    async def fake_sleep(seconds: float) -> None:
+        nonlocal now
+        sleeps.append(seconds)
+        now += seconds
+
+    actuator = AsyncTapoActuator(
+        host="192.168.1.50",
+        credentials=_make_credentials(),
+        config=config,
+        device_factory=lambda _h, _c: _return_device(rec_device),
+        sleep=fake_sleep,
+        clock=lambda: now,
+    )
+
+    await actuator.startup_safe_off()
+    # Only 1.0s elapsed since startup_safe_off() — must wait 2.0s more before turning ON.
+    now += 1.0
+    await actuator.fire(
+        DeterrencePulse(segments=(PulseSegment(on_seconds=3.0, off_seconds=3.0),), reason="test")
+    )
+
+    assert sleeps == [2.0, 3.0, 3.0]
+    assert timeline == [
+        ("turn_off", 0.0),
+        ("turn_on", 3.0),
+        ("turn_off", 6.0),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_fire_enforces_hard_max_on_timeout_and_turns_off() -> None:
+    import asyncio
+
+    from anti_bird.adapters.tapo_actuator import ActuatorTimeoutError
+    from anti_bird.domain import DeterrencePulse, PulseSegment
+
+    device = FakeTapoDevice()
+    config = ActuatorConfig(
+        tapo_host="192.168.1.50",
+        min_segment_seconds=3.0,
+        hard_max_on_seconds=3.0,
+    )
+    hang_forever = asyncio.Event()
+
+    async def stalling_sleep(_seconds: float) -> None:
+        await hang_forever.wait()
+
+    actuator = AsyncTapoActuator(
+        host="192.168.1.50",
+        credentials=_make_credentials(),
+        config=config,
+        device_factory=lambda _h, _c: _return_device(device),
+        sleep=stalling_sleep,
+    )
+
+    with pytest.raises(ActuatorTimeoutError):
+        await actuator.fire(
+            DeterrencePulse(
+                segments=(PulseSegment(on_seconds=3.0, off_seconds=3.0),),
+                reason="timeout-test",
+            )
+        )
+
+    assert device.events == ["turn_on", "turn_off"]
+    assert device.is_on is False
+
+
+@pytest.mark.asyncio
+async def test_fire_turns_off_on_mid_pulse_exception_and_sanitizes_turn_on_errors() -> None:
+    from anti_bird.domain import DeterrencePulse, PulseSegment
+
+    pulse = DeterrencePulse(
+        segments=(PulseSegment(on_seconds=3.0, off_seconds=3.0),),
+        reason="error-test",
+    )
+
+    device = FakeTapoDevice()
+
+    async def exploding_sleep(_seconds: float) -> None:
+        raise RuntimeError("sleep boom")
+
+    actuator = AsyncTapoActuator(
+        host="192.168.1.50",
+        credentials=_make_credentials(),
+        config=ActuatorConfig(tapo_host="192.168.1.50"),
+        device_factory=lambda _h, _c: _return_device(device),
+        sleep=exploding_sleep,
+    )
+    with pytest.raises(RuntimeError, match="sleep boom"):
+        await actuator.fire(pulse)
+    assert device.events == ["turn_on", "turn_off"]
+    assert device.is_on is False
+
+    secret = "raw-secret-in-exc"
+    auth_fail_device = FakeTapoDevice(on_turn_on=AuthenticationError(f"denied {secret}"))
+    auth_actuator = AsyncTapoActuator(
+        host="192.168.1.50",
+        credentials=_make_credentials(secret),
+        config=ActuatorConfig(tapo_host="192.168.1.50"),
+        device_factory=lambda _h, _c: _return_device(auth_fail_device),
+    )
+    with pytest.raises(ActuatorAuthError) as auth_exc:
+        await auth_actuator.fire(pulse)
+    assert secret not in str(auth_exc.value)
+    assert auth_fail_device.events == ["turn_on", "turn_off"]
+
+    off_fail_device = FakeTapoDevice(on_turn_off=KasaException(f"off failed {secret}"))
+
+    async def instant_sleep(_seconds: float) -> None:
+        return None
+
+    off_actuator = AsyncTapoActuator(
+        host="192.168.1.50",
+        credentials=_make_credentials(secret),
+        config=ActuatorConfig(tapo_host="192.168.1.50"),
+        device_factory=lambda _h, _c: _return_device(off_fail_device),
+        sleep=instant_sleep,
+    )
+    with pytest.raises(ActuatorConnectionError) as off_exc:
+        await off_actuator.fire(pulse)
+    assert secret not in str(off_exc.value)
+    assert off_fail_device.events == ["turn_on", "turn_off"]
+
+
+@pytest.mark.asyncio
+async def test_fire_completes_async_turn_off_when_cancelled_mid_pulse() -> None:
+    import asyncio
+
+    from anti_bird.domain import DeterrencePulse, PulseSegment
+
+    turn_off_completed = False
+    started_on_dwell = asyncio.Event()
+
+    class SlowOffDevice(FakeTapoDevice):
+        async def turn_off(self) -> dict[str, object]:
+            nonlocal turn_off_completed
+            self.events.append("turn_off_start")
+            await asyncio.sleep(0.05)
+            self.is_on = False
+            turn_off_completed = True
+            self.events.append("turn_off_done")
+            return {}
+
+    device = SlowOffDevice()
+
+    async def waiting_sleep(_seconds: float) -> None:
+        started_on_dwell.set()
+        await asyncio.Event().wait()
+
+    actuator = AsyncTapoActuator(
+        host="192.168.1.50",
+        credentials=_make_credentials(),
+        config=ActuatorConfig(tapo_host="192.168.1.50"),
+        device_factory=lambda _h, _c: _return_device(device),
+        sleep=waiting_sleep,
+    )
+
+    task = asyncio.create_task(
+        actuator.fire(
+            DeterrencePulse(
+                segments=(PulseSegment(on_seconds=3.0, off_seconds=3.0),),
+                reason="cancel-test",
+            )
+        )
+    )
+    await started_on_dwell.wait()
+    task.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert turn_off_completed is True
+    assert device.is_on is False
+    assert device.events == ["turn_on", "turn_off_start", "turn_off_done"]
+
+
+@pytest.mark.parametrize("sig", ["SIGINT", "SIGTERM"])
+def test_tapo_deterrent_actuator_turns_off_on_signal_and_restores_handlers(sig: str) -> None:
+    import asyncio
+    import signal
+
+    from anti_bird.adapters.tapo_actuator import SignalInterruptedError, TapoDeterrentActuator
+    from anti_bird.domain import DeterrencePulse, PulseSegment
+    from anti_bird.ports import DeterrentActuator
+
+    signum = getattr(signal, sig)
+    previous_handler = signal.getsignal(signum)
+    device = FakeTapoDevice()
+
+    async def signal_during_dwell(_seconds: float) -> None:
+        signal.raise_signal(signum)
+        await asyncio.Event().wait()
+
+    actuator = TapoDeterrentActuator(
+        host="192.168.1.50",
+        credentials=_make_credentials(),
+        config=ActuatorConfig(tapo_host="192.168.1.50"),
+        device_factory=lambda _h, _c: _return_device(device),
+        sleep=signal_during_dwell,
+    )
+    typed_port: DeterrentActuator = actuator
+    assert typed_port is actuator
+
+    with pytest.raises(SignalInterruptedError) as exc_info:
+        try:
+            typed_port.fire(
+                DeterrencePulse(
+                    segments=(PulseSegment(on_seconds=3.0, off_seconds=3.0),),
+                    reason="signal-test",
+                )
+            )
+        finally:
+            typed_port.shutdown_off()
+
+    assert exc_info.value.signum == signum
+    assert signal.getsignal(signum) == previous_handler
+    assert device.is_on is False
+    assert device.events == ["turn_on", "turn_off", "turn_off", "disconnect"]
+
+
+def test_tapo_deterrent_actuator_happy_path_and_idempotent_shutdown() -> None:
+    from anti_bird.adapters.tapo_actuator import TapoDeterrentActuator
+    from anti_bird.domain import DeterrencePulse, PulseSegment
+
+    device = FakeTapoDevice()
+    now = 0.0
+
+    async def fake_sleep(seconds: float) -> None:
+        nonlocal now
+        now += seconds
+
+    actuator = TapoDeterrentActuator(
+        host="192.168.1.50",
+        credentials=_make_credentials(),
+        config=ActuatorConfig(tapo_host="192.168.1.50"),
+        device_factory=lambda _h, _c: _return_device(device),
+        sleep=fake_sleep,
+        clock=lambda: now,
+    )
+
+    try:
+        actuator.startup_safe_off()
+        actuator.fire(
+            DeterrencePulse(
+                segments=(PulseSegment(on_seconds=3.0, off_seconds=3.0),),
+                reason="sync-test",
+            )
+        )
+    finally:
+        actuator.shutdown_off()
+        actuator.shutdown_off()
+
+    assert device.events == ["turn_off", "turn_on", "turn_off", "turn_off", "disconnect"]
+    assert device.is_on is False
