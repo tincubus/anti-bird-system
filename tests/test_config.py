@@ -1,0 +1,339 @@
+from datetime import datetime, time
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+import yaml
+from pydantic import ValidationError
+
+from anti_bird.config import format_validation_error, load_config
+from anti_bird.domain import BoundingBox, Detection, Frame, Point, PulseSegment
+
+
+def _valid_raw_config() -> dict[str, Any]:
+    return {
+        "protected_zone": {
+            "vertices": [
+                {"x": 10, "y": 20},
+                {"x": 110, "y": 20},
+                {"x": 110, "y": 120},
+                {"x": 10, "y": 120},
+            ]
+        },
+        "confirmed_presence": {"min_detections": 3, "window_seconds": 5.0},
+        "active_window": {"start": "06:00", "end": "19:00"},
+        "cooldown_seconds": 60.0,
+        "max_activations_per_hour": 12,
+        "pulse": {
+            "min_on_seconds": 3.0,
+            "max_on_seconds": 5.0,
+            "min_off_seconds": 3.0,
+            "max_off_seconds": 4.5,
+            "min_segments": 1,
+            "max_segments": 3,
+        },
+    }
+
+
+def _write_yaml(path: Path, data: dict[str, Any]) -> Path:
+    path.write_text(yaml.safe_dump(data), encoding="utf-8")
+    return path
+
+
+def test_load_config_parses_valid_yaml(tmp_path: Path) -> None:
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text(
+        """
+protected_zone:
+  vertices:
+    - { x: 10, y: 20 }
+    - { x: 110, y: 20 }
+    - { x: 110, y: 120 }
+    - { x: 10, y: 120 }
+confirmed_presence:
+  min_detections: 3
+  window_seconds: 5.0
+active_window:
+  start: "06:00"
+  end: "19:00"
+cooldown_seconds: 60.0
+max_activations_per_hour: 12
+pulse:
+  min_on_seconds: 3.0
+  max_on_seconds: 5.0
+  min_off_seconds: 3.0
+  max_off_seconds: 4.5
+  min_segments: 1
+  max_segments: 3
+""".lstrip(),
+        encoding="utf-8",
+    )
+
+    config = load_config(config_file)
+
+    assert config.protected_zone.to_polygon().vertices == (
+        Point(10.0, 20.0),
+        Point(110.0, 20.0),
+        Point(110.0, 120.0),
+        Point(10.0, 120.0),
+    )
+    assert config.confirmed_presence.min_detections == 3
+    assert config.confirmed_presence.window_seconds == 5.0
+    assert config.active_window.start == time(6, 0)
+    assert config.active_window.end == time(19, 0)
+    assert config.cooldown_seconds == 60.0
+    assert config.max_activations_per_hour == 12
+    assert config.pulse.min_on_seconds == 3.0
+    assert config.pulse.max_on_seconds == 5.0
+    assert config.pulse.min_off_seconds == 3.0
+    assert config.pulse.max_off_seconds == 4.5
+    assert config.pulse.min_segments == 1
+    assert config.pulse.max_segments == 3
+    assert config.detector.bird_labels == ("bird",)
+
+
+@pytest.mark.parametrize(
+    "forbidden_key",
+    ["rtsp_password", "tapo_password", "password", "unknown_field"],
+)
+def test_load_config_rejects_secret_and_unknown_top_level_keys(
+    tmp_path: Path,
+    forbidden_key: str,
+) -> None:
+    raw = _valid_raw_config()
+    raw[forbidden_key] = "secret"
+    config_file = _write_yaml(tmp_path / "bad.yaml", raw)
+
+    with pytest.raises(ValidationError, match=forbidden_key):
+        load_config(config_file)
+
+
+def test_load_config_rejects_nested_unknown_key(tmp_path: Path) -> None:
+    raw = _valid_raw_config()
+    raw["detector"] = {"bird_labels": ["bird"], "tapo_password": "secret"}
+    config_file = _write_yaml(tmp_path / "bad.yaml", raw)
+
+    with pytest.raises(ValidationError, match="tapo_password"):
+        load_config(config_file)
+
+
+def test_load_config_rejects_polygon_with_fewer_than_three_vertices(tmp_path: Path) -> None:
+    raw = _valid_raw_config()
+    raw["protected_zone"]["vertices"] = [{"x": 0, "y": 0}, {"x": 10, "y": 10}]
+    config_file = _write_yaml(tmp_path / "bad.yaml", raw)
+
+    with pytest.raises(ValidationError, match="vertices"):
+        load_config(config_file)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("min_on_seconds", 2.9),
+        ("min_off_seconds", 2.5),
+        ("max_on_seconds", 2.0),
+        ("max_off_seconds", 2.0),
+        ("min_segments", 0),
+        ("max_segments", 0),
+    ],
+)
+def test_load_config_enforces_relay_safe_pulse_bounds(
+    tmp_path: Path,
+    field: str,
+    value: float | int,
+) -> None:
+    raw = _valid_raw_config()
+    raw["pulse"][field] = value
+    config_file = _write_yaml(tmp_path / "bad.yaml", raw)
+
+    with pytest.raises(ValidationError):
+        load_config(config_file)
+
+
+@pytest.mark.parametrize(
+    ("min_field", "max_field", "min_val", "max_val"),
+    [
+        ("min_on_seconds", "max_on_seconds", 6.0, 4.0),
+        ("min_off_seconds", "max_off_seconds", 5.0, 3.0),
+        ("min_segments", "max_segments", 3, 2),
+    ],
+)
+def test_load_config_rejects_inverted_pulse_bounds(
+    tmp_path: Path,
+    min_field: str,
+    max_field: str,
+    min_val: float | int,
+    max_val: float | int,
+) -> None:
+    raw = _valid_raw_config()
+    raw["pulse"][min_field] = min_val
+    raw["pulse"][max_field] = max_val
+    config_file = _write_yaml(tmp_path / "bad.yaml", raw)
+
+    with pytest.raises(ValidationError, match=max_field):
+        load_config(config_file)
+
+
+def test_load_config_rejects_unquoted_yaml_sexagesimal_time(tmp_path: Path) -> None:
+    config_file = tmp_path / "bad_time.yaml"
+    dumped = yaml.safe_dump(_valid_raw_config())
+    content = dumped.replace('"19:00"', "19:00").replace("'19:00'", "19:00")
+    config_file.write_text(content, encoding="utf-8")
+
+    with pytest.raises(ValidationError, match='quoted "HH:MM"'):
+        load_config(config_file)
+
+
+@pytest.mark.parametrize(
+    "bad_time",
+    ["25:00", "12:60", "6:00", "06:00:00", "06:00\n", "٠٦:٠٠", "morning"],
+)
+def test_load_config_rejects_invalid_active_window_time_strings(
+    tmp_path: Path,
+    bad_time: str,
+) -> None:
+    raw = _valid_raw_config()
+    raw["active_window"]["start"] = bad_time
+    config_file = _write_yaml(tmp_path / "bad.yaml", raw)
+
+    with pytest.raises(ValidationError):
+        load_config(config_file)
+
+
+@pytest.mark.parametrize(
+    ("section", "field", "value"),
+    [
+        ("confirmed_presence", "min_detections", 0),
+        ("confirmed_presence", "window_seconds", 0.0),
+        ("confirmed_presence", "window_seconds", float("inf")),
+        ("confirmed_presence", "window_seconds", float("nan")),
+        ("detector", "bird_labels", []),
+        ("detector", "bird_labels", ["bird", "   "]),
+    ],
+)
+def test_load_config_rejects_invalid_policy_and_detector_fields(
+    tmp_path: Path,
+    section: str,
+    field: str,
+    value: Any,
+) -> None:
+    raw = _valid_raw_config()
+    raw.setdefault(section, {})[field] = value
+    config_file = _write_yaml(tmp_path / "bad.yaml", raw)
+
+    with pytest.raises(ValidationError):
+        load_config(config_file)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("cooldown_seconds", -1.0),
+        ("cooldown_seconds", float("inf")),
+        ("cooldown_seconds", float("nan")),
+        ("max_activations_per_hour", 0),
+    ],
+)
+def test_load_config_rejects_invalid_rate_limits(
+    tmp_path: Path,
+    field: str,
+    value: float | int,
+) -> None:
+    raw = _valid_raw_config()
+    raw[field] = value
+    config_file = _write_yaml(tmp_path / "bad.yaml", raw)
+
+    with pytest.raises(ValidationError):
+        load_config(config_file)
+
+
+@pytest.mark.parametrize("bad_float", [float("inf"), float("-inf"), float("nan")])
+@pytest.mark.parametrize(
+    "pulse_field",
+    ["min_on_seconds", "max_on_seconds", "min_off_seconds", "max_off_seconds"],
+)
+def test_load_config_rejects_non_finite_pulse_floats(
+    tmp_path: Path,
+    pulse_field: str,
+    bad_float: float,
+) -> None:
+    raw = _valid_raw_config()
+    raw["pulse"][pulse_field] = bad_float
+    config_file = _write_yaml(tmp_path / "bad.yaml", raw)
+
+    with pytest.raises(ValidationError):
+        load_config(config_file)
+
+
+@pytest.mark.parametrize("bad_float", [float("inf"), float("-inf"), float("nan")])
+@pytest.mark.parametrize("coord", ["x", "y"])
+def test_load_config_rejects_non_finite_polygon_vertices(
+    tmp_path: Path,
+    coord: str,
+    bad_float: float,
+) -> None:
+    raw = _valid_raw_config()
+    raw["protected_zone"]["vertices"][0][coord] = bad_float
+    config_file = _write_yaml(tmp_path / "bad.yaml", raw)
+
+    with pytest.raises(ValidationError):
+        load_config(config_file)
+
+
+def test_load_config_rejects_yaml_literal_inf_and_nan(tmp_path: Path) -> None:
+    for literal in (".inf", ".nan"):
+        config_file = tmp_path / f"bad_{literal.strip('.')}.yaml"
+        dumped = yaml.safe_dump(_valid_raw_config())
+        content = dumped.replace("cooldown_seconds: 60.0", f"cooldown_seconds: {literal}")
+        config_file.write_text(content, encoding="utf-8")
+        with pytest.raises(ValidationError):
+            load_config(config_file)
+
+
+def test_domain_value_objects_reject_non_finite_floats() -> None:
+    valid_box = BoundingBox(x1=0.0, y1=0.0, x2=10.0, y2=10.0)
+    blank = np.zeros((2, 2, 3), dtype=np.uint8)
+    now = datetime(2026, 12, 29, 10, 0, 0)
+
+    for bad_float in (float("inf"), float("-inf"), float("nan")):
+        with pytest.raises(ValueError, match="finite"):
+            Point(x=bad_float, y=0.0)
+        with pytest.raises(ValueError, match="finite"):
+            BoundingBox(x1=0.0, y1=0.0, x2=bad_float, y2=10.0)
+        with pytest.raises(ValueError, match="finite"):
+            PulseSegment(on_seconds=bad_float, off_seconds=3.0)
+        with pytest.raises(ValueError, match="finite"):
+            PulseSegment(on_seconds=3.0, off_seconds=bad_float)
+        with pytest.raises(ValueError, match="finite"):
+            Detection(label="bird", confidence=bad_float, box=valid_box)
+        with pytest.raises(ValueError, match="finite"):
+            Frame(image=blank, timestamp=now, monotonic_time=bad_float, sequence=0)
+
+
+@pytest.mark.parametrize("bad_start", ["super-secret-value", "99:99"])
+def test_format_validation_error_redacts_invalid_active_window_values(
+    tmp_path: Path,
+    bad_start: str,
+) -> None:
+    raw = _valid_raw_config()
+    raw["active_window"]["start"] = bad_start
+    config_file = _write_yaml(tmp_path / "bad.yaml", raw)
+
+    with pytest.raises(ValidationError) as exc_info:
+        load_config(config_file)
+
+    formatted = format_validation_error(exc_info.value)
+    assert "active_window.start" in formatted
+    assert bad_start not in formatted
+
+
+def test_load_config_errors_on_missing_file_and_non_mapping_yaml(tmp_path: Path) -> None:
+    with pytest.raises(FileNotFoundError):
+        load_config(tmp_path / "does_not_exist.yaml")
+
+    list_yaml = tmp_path / "list.yaml"
+    list_yaml.write_text("- item1\n- item2\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="mapping"):
+        load_config(list_yaml)
+
