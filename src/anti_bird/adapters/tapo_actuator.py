@@ -98,11 +98,34 @@ def _format_timeout_message(host: str, max_on_seconds: float, *, off_confirmed: 
     )
 
 
-async def _cancel_and_drain(task: asyncio.Task[Any]) -> None:
+_DRAIN_TIMEOUT_SECONDS = 0.05
+
+
+def _consume_task_exception(task: asyncio.Task[Any]) -> None:
+    if not task.cancelled():
+        with contextlib.suppress(Exception):
+            task.exception()
+
+
+async def _cancel_and_drain(task: asyncio.Task[Any]) -> bool:
     if not task.done():
         task.cancel()
-    with contextlib.suppress(asyncio.CancelledError, Exception, TimeoutError):
-        await asyncio.wait_for(asyncio.shield(task), timeout=0.05)
+    outer_cancelled = False
+    loop = asyncio.get_running_loop()
+    drain_deadline = loop.time() + _DRAIN_TIMEOUT_SECONDS
+    while not task.done():
+        remaining = drain_deadline - loop.time()
+        if remaining <= 0.0:
+            break
+        try:
+            await asyncio.wait({task}, timeout=remaining)
+        except asyncio.CancelledError:
+            outer_cancelled = True
+    if task.done():
+        _consume_task_exception(task)
+    else:
+        task.add_done_callback(_consume_task_exception)
+    return outer_cancelled
 
 
 async def _await_shielded(
@@ -121,12 +144,16 @@ async def _await_shielded(
             else:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0.0:
-                    await _cancel_and_drain(task)
+                    outer_cancelled = await _cancel_and_drain(task)
+                    if cancelled or outer_cancelled:
+                        raise asyncio.CancelledError
                     raise TimeoutError("Timed out awaiting shielded operation.")
                 try:
                     await asyncio.wait_for(asyncio.shield(task), timeout=remaining)
                 except TimeoutError:
-                    await _cancel_and_drain(task)
+                    outer_cancelled = await _cancel_and_drain(task)
+                    if cancelled or outer_cancelled:
+                        raise asyncio.CancelledError from None
                     raise TimeoutError("Timed out awaiting shielded operation.") from None
         except asyncio.CancelledError:
             cancelled = True
@@ -250,9 +277,9 @@ class AsyncTapoActuator:
         async def _turn_off_and_record() -> None:
             nonlocal succeeded
             await device.turn_off()
-            succeeded = True
             self._last_off_monotonic = self._clock()
             self._last_off_confirmed = True
+            succeeded = True
 
         try:
             await _await_shielded(_turn_off_and_record(), timeout=timeout)
@@ -317,6 +344,7 @@ class AsyncTapoActuator:
                 self._last_off_confirmed = False
                 try:
                     await asyncio.wait_for(device.turn_on(), timeout=max_on)
+                # kasa.TimeoutError subclasses both KasaException and TimeoutError; catch it first.
                 except (AuthenticationError, KasaException) as exc:
                     raise _translate_device_error(self._host, exc, action="turn_on") from None
                 except TimeoutError:

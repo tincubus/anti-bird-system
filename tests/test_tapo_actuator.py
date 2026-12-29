@@ -15,6 +15,8 @@ from anti_bird.adapters.tapo_actuator import (
     SignalInterruptedError,
     TapoDeterrentActuator,
     TapoDeviceProtocol,
+    _await_shielded,
+    _cancel_and_drain,
     connect_tapo_device,
     enforce_relay_safe_pulse,
 )
@@ -874,3 +876,83 @@ def test_tapo_deterrent_actuator_happy_path_and_idempotent_shutdown() -> None:
 
     assert device.events == ["turn_off", "turn_on", "turn_off", "turn_off", "disconnect"]
     assert device.is_on is False
+
+
+@pytest.mark.asyncio
+async def test_await_shielded_preserves_outer_cancel_during_drain_and_before_timeout() -> None:
+    # 1) Outer cancellation arriving during _cancel_and_drain keeps draining and re-raises.
+    drain_started = asyncio.Event()
+    drain_finished = False
+
+    async def _slow_cleanup() -> None:
+        nonlocal drain_finished
+        drain_started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            await asyncio.sleep(0.03)
+            drain_finished = True
+            raise
+
+    drain_target = asyncio.create_task(_slow_cleanup())
+    drain_runner = asyncio.create_task(_cancel_and_drain(drain_target))
+    await drain_started.wait()
+    await asyncio.sleep(0)
+    drain_runner.cancel()
+    outer_cancelled = await drain_runner
+    assert outer_cancelled is True
+    assert drain_finished is True
+    assert drain_target.done() is True
+
+    # 2) Cancel arriving before timeout in _await_shielded raises CancelledError, not TimeoutError.
+    started = asyncio.Event()
+    cleanup_done = False
+
+    async def _hang_then_slow_cancel() -> None:
+        nonlocal cleanup_done
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            await asyncio.sleep(0.02)
+            cleanup_done = True
+            raise
+
+    shielded_task = asyncio.create_task(_await_shielded(_hang_then_slow_cancel(), timeout=0.05))
+    await started.wait()
+    shielded_task.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await shielded_task
+    assert cleanup_done is True
+
+    # 3) Cancel arriving during shutdown_off() propagates CancelledError after disconnecting.
+    turn_off_started = asyncio.Event()
+
+    class SlowShutdownDevice(FakeTapoDevice):
+        async def turn_off(self) -> dict[str, object]:
+            self.events.append("turn_off_start")
+            turn_off_started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                self.events.append("turn_off_cancelled")
+                raise
+            return {}
+
+    device = SlowShutdownDevice()
+    actuator = AsyncTapoActuator(
+        host="192.168.1.50",
+        credentials=_make_credentials(),
+        config=ActuatorConfig(tapo_host="192.168.1.50"),
+        device_factory=lambda _h, _c: _return_device(device),
+        shutdown_timeout_seconds=0.05,
+    )
+    await actuator._ensure_device()
+    shutdown_task = asyncio.create_task(actuator.shutdown_off())
+    await turn_off_started.wait()
+    shutdown_task.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await shutdown_task
+    assert device.events == ["turn_off_start", "turn_off_cancelled", "disconnect"]
