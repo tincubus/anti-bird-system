@@ -1013,3 +1013,40 @@ def test_load_config_rejects_credentials_in_camera_yaml_without_leaking(
     formatted = format_validation_error(exc_info.value)
     assert f"camera.{secret_key}" in formatted
     assert secret_value not in formatted
+
+
+@pytest.mark.parametrize("bad_host", ["192.168.1.25:554", "user:secret", "[::1]:554", "[bad:host]"])
+def test_load_config_rejects_non_ipv6_colon_hosts_without_leaking(
+    tmp_path: Path, bad_host: str
+) -> None:
+    for section, field in (("camera", "host"), ("actuator", "tapo_host")):
+        raw = _valid_raw_config()
+        raw[section] = {field: bad_host}
+        config_file = _write_yaml(tmp_path / f"bad_{section}.yaml", raw)
+
+        with pytest.raises(ValidationError) as exc_info:
+            load_config(config_file)
+
+        formatted = format_validation_error(exc_info.value)
+        assert f"{section}.{field}" in formatted
+        assert "secret" not in formatted
+
+
+@pytest.mark.parametrize(
+    ("raw_host", "expected"),
+    [
+        ("::1", "::1"),
+        ("fe80::1", "fe80::1"),
+        ("[2001:db8::5]", "2001:db8::5"),
+    ],
+)
+def test_load_config_accepts_and_normalizes_ipv6_hosts(
+    tmp_path: Path, raw_host: str, expected: str
+) -> None:
+    raw = _valid_raw_config()
+    raw["camera"] = {"host": raw_host}
+    raw["actuator"] = {"tapo_host": raw_host}
+    config = load_config(_write_yaml(tmp_path / "ipv6.yaml", raw))
+
+    assert config.camera.host == expected
+    assert config.actuator.tapo_host == expected

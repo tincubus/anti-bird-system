@@ -19,8 +19,28 @@ _RTSP_URL_VAR = "RTSP_URL"
 _RTSP_USERNAME_VAR = "RTSP_USERNAME"
 _RTSP_PASSWORD_VAR = "RTSP_PASSWORD"
 _ALLOWED_RTSP_SCHEMES = frozenset({"rtsp", "rtsps"})
-_SENSITIVE_QUERY_KEYS = frozenset({"password", "pass", "token", "pwd"})
+_SENSITIVE_QUERY_KEYS = frozenset(
+    {
+        "password",
+        "passwd",
+        "pass",
+        "pwd",
+        "user",
+        "username",
+        "auth",
+        "authorization",
+        "token",
+        "access_token",
+        "api_key",
+        "apikey",
+        "secret",
+        "sid",
+        "sessionid",
+        "sig",
+    }
+)
 _SCHEME_PATTERN = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*")
+_QUERY_DELIMITER_PATTERN = re.compile(r"([&;])")
 _AUTHORITY_STOP_CHARS = ("/", "?", "#")
 
 
@@ -47,8 +67,8 @@ class RtspEndpoint:
         return self.redacted_url
 
 
-def _split_url_parts(raw_url: str) -> tuple[str, str | None, str, str] | None:
-    """Split URL into (scheme, userinfo, hostport, suffix) or return None if malformed."""
+def _split_url_parts(raw_url: str) -> tuple[str, str | None, str, int | None, str] | None:
+    """Split URL into (scheme, userinfo, hostport, port, suffix) or return None if unsafe."""
     if "://" not in raw_url:
         return None
     scheme, rest = raw_url.split("://", 1)
@@ -58,6 +78,9 @@ def _split_url_parts(raw_url: str) -> tuple[str, str | None, str, str] | None:
     stop_indices = [idx for ch in _AUTHORITY_STOP_CHARS if (idx := rest.find(ch)) != -1]
     split_at = min(stop_indices) if stop_indices else len(rest)
     authority, suffix = rest[:split_at], rest[split_at:]
+    # Fail closed if '@' appears after '/', '?', or '#' (unencoded delimiter inside userinfo).
+    if "@" in suffix:
+        return None
     if "@" in authority:
         userinfo, hostport = authority.rsplit("@", 1)
     else:
@@ -67,30 +90,34 @@ def _split_url_parts(raw_url: str) -> tuple[str, str | None, str, str] | None:
     try:
         parsed = urlsplit(f"{scheme_lower}://{hostport}")
         hostname = parsed.hostname
-        _ = parsed.port
+        port = parsed.port
     except ValueError:
         return None
     if not hostname:
         return None
-    return scheme_lower, userinfo, hostport, suffix
+    return scheme_lower, userinfo, hostport, port, suffix
 
 
 def _redact_query_string(query: str) -> str:
     if not query:
         return query
-    pairs: list[str] = []
-    for pair in query.split("&"):
-        if "=" in pair:
-            key, _ = pair.split("=", 1)
+    parts = _QUERY_DELIMITER_PATTERN.split(query)
+    redacted_parts: list[str] = []
+    for index, token in enumerate(parts):
+        if index % 2 == 1:
+            redacted_parts.append(token)
+            continue
+        if "=" in token:
+            key, _ = token.split("=", 1)
             if unquote_plus(key).lower() in _SENSITIVE_QUERY_KEYS:
-                pairs.append(f"{key}=***")
+                redacted_parts.append(f"{key}=***")
                 continue
-        pairs.append(pair)
-    return "&".join(pairs)
+        redacted_parts.append(token)
+    return "".join(redacted_parts)
 
 
 def redact_url(url: str) -> str:
-    """Strip userinfo and sensitive query parameter values from a URL without leaking secrets."""
+    """Strip userinfo, sensitive query parameter values, and fragments without leaking secrets."""
     cleaned = url.strip()
     parts = _split_url_parts(cleaned)
     if parts is None:
@@ -100,7 +127,7 @@ def redact_url(url: str) -> str:
                 return f"{scheme.lower()}://<redacted>"
         return "<redacted>"
 
-    scheme, userinfo, hostport, suffix = parts
+    scheme, userinfo, hostport, _port, suffix = parts
     if userinfo is None:
         redacted_userinfo = ""
     elif ":" in userinfo:
@@ -111,7 +138,8 @@ def redact_url(url: str) -> str:
     path_and_query, hash_sep, fragment = suffix.partition("#")
     path, query_sep, query = path_and_query.partition("?")
     redacted_query = _redact_query_string(query) if query_sep else ""
-    redacted_suffix = f"{path}{query_sep}{redacted_query}{hash_sep}{fragment}"
+    redacted_fragment = f"{hash_sep}***" if fragment else ""
+    redacted_suffix = f"{path}{query_sep}{redacted_query}{redacted_fragment}"
     return f"{scheme}://{redacted_userinfo}{hostport}{redacted_suffix}"
 
 
@@ -201,12 +229,9 @@ def load_rtsp_endpoint(
             raise ValueError(
                 "Invalid RTSP_URL: expected an rtsp:// or rtsps:// URL with a valid host and port."
             ) from None
-        scheme, _, hostport, _ = parts
+        scheme, _userinfo, _hostport, parsed_port, _suffix = parts
         if scheme not in _ALLOWED_RTSP_SCHEMES:
-            raise ValueError(
-                "Invalid RTSP_URL: scheme must be rtsp or rtsps."
-            ) from None
-        parsed_port = urlsplit(f"{scheme}://{hostport}").port
+            raise ValueError("Invalid RTSP_URL: scheme must be rtsp or rtsps.") from None
         if parsed_port is not None and not (1 <= parsed_port <= 65535):
             raise ValueError("Invalid RTSP_URL: port must be between 1 and 65535.") from None
         return RtspEndpoint(url=cleaned_url, redacted_url=redact_url(cleaned_url))

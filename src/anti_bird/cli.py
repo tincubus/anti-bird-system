@@ -94,12 +94,24 @@ def _build_live_actuator(
     return _build_tapo_actuator(config, credentials)
 
 
-def _format_veto_status(app_config: AppConfig, *, veto_overridden: bool) -> str:
+def _resolve_veto_config(app_config: AppConfig, *, no_veto: bool) -> tuple[AppConfig, str]:
+    veto_overridden = no_veto and app_config.safety_veto.enabled
     if veto_overridden:
-        return "disabled (--no-veto)"
+        app_config = app_config.with_veto_disabled()
+        return app_config, "disabled (--no-veto)"
     if not app_config.safety_veto.enabled:
-        return "disabled"
-    return "enabled"
+        return app_config, "disabled"
+    return app_config, "enabled"
+
+
+def _make_stderr_writer() -> StreamErrorCallback:
+    lock = threading.Lock()
+
+    def _write(message: str) -> None:
+        with lock:
+            typer.echo(message, err=True)
+
+    return _write
 
 
 @app.callback()
@@ -201,9 +213,7 @@ def replay(
     """Replay local media through the core policy pipeline in dry-run mode."""
     app_config = _load_app_config(config)
     try:
-        veto_overridden = no_veto and app_config.safety_veto.enabled
-        if veto_overridden:
-            app_config = app_config.with_veto_disabled()
+        app_config, veto_status = _resolve_veto_config(app_config, no_veto=no_veto)
         clock = _ReplayClock(start_wall=datetime.now())
         detector = _build_detector(app_config)
         media_source = LocalMediaSource(
@@ -228,8 +238,6 @@ def replay(
     except (ValueError, OSError) as exc:
         typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(code=1) from exc
-
-    veto_status = _format_veto_status(app_config, veto_overridden=veto_overridden)
 
     typer.echo(f"Replay source: {path}")
     typer.echo("Actuator mode: dry-run (no hardware accessed)")
@@ -279,13 +287,14 @@ def snapshot(
     stop_event = threading.Event()
     source: RtspFrameSource | None = None
     output_path = output.expanduser()
+    emit_stderr = _make_stderr_writer()
     try:
         source = _build_rtsp_source(
             app_config,
             endpoint,
             _SystemClock(),
             stop_event,
-            lambda msg: typer.echo(msg, err=True),
+            emit_stderr,
         )
         frame = source.read_one(timeout_seconds=timeout)
         annotated = annotate_frame(frame.image, app_config.protected_zone.to_polygon())
@@ -300,7 +309,7 @@ def snapshot(
                 "(check output path and file extension)."
             )
     except (RtspStreamError, OSError, ValueError) as exc:
-        typer.echo(f"Error: {exc}", err=True)
+        emit_stderr(f"Error: {exc}")
         raise typer.Exit(code=1) from exc
     finally:
         if source is not None:
@@ -337,13 +346,11 @@ def run(
     """Run the live RTSP detection and deterrence pipeline.
 
     Exits with status 0 after a clean shutdown on SIGINT or SIGTERM so service
-    supervisors (for example, systemd) treat intentional stops as graceful.
+    supervisors (for example, systemd) treat intentional stops as graceful. Exits
+    nonzero (128 + signal) if shutdown cannot confirm the Deterrent is OFF.
     """
     app_config = _load_app_config(config)
-    veto_overridden = no_veto and app_config.safety_veto.enabled
-    if veto_overridden:
-        app_config = app_config.with_veto_disabled()
-    veto_status = _format_veto_status(app_config, veto_overridden=veto_overridden)
+    app_config, veto_status = _resolve_veto_config(app_config, no_veto=no_veto)
 
     try:
         endpoint = load_rtsp_endpoint(app_config.camera, env_file=env_file)
@@ -366,7 +373,8 @@ def run(
     source: RtspFrameSource | None = None
     pipeline_started = False
     summary = None
-    interrupted_mid_pulse = False
+    interrupted_by_signal = False
+    emit_stderr = _make_stderr_writer()
 
     def _handle_stop(signum: int, _frame: Any) -> None:
         nonlocal received_signal
@@ -388,7 +396,7 @@ def run(
             endpoint,
             clock,
             stop_event,
-            lambda msg: typer.echo(msg, err=True),
+            emit_stderr,
         )
         pipeline = DetectionPipeline(
             config=app_config,
@@ -407,28 +415,36 @@ def run(
         stop_event.set()
         if received_signal is None:
             received_signal = exc.signum
-        interrupted_mid_pulse = True
+        if not exc.off_confirmed:
+            emit_stderr(f"Error: {exc}")
+            raise typer.Exit(code=128 + exc.signum) from exc
+        interrupted_by_signal = True
     except (ActuatorError, RtspStreamError, OSError, ValueError) as exc:
-        typer.echo(f"Error: {exc}", err=True)
+        emit_stderr(f"Error: {exc}")
         raise typer.Exit(code=1) from exc
     finally:
-        if not pipeline_started:
-            try:
-                if source is not None:
-                    source.close()
-            finally:
-                actuator.shutdown_off()
-        if is_main:
-            for sig, prev in previous_handlers.items():
-                signal.signal(sig, prev)
+        try:
+            if not pipeline_started:
+                try:
+                    if source is not None:
+                        source.close()
+                finally:
+                    try:
+                        actuator.shutdown_off()
+                    except ActuatorError as shutdown_exc:
+                        emit_stderr(f"Warning: {shutdown_exc}")
+        finally:
+            if is_main:
+                for sig, prev in previous_handlers.items():
+                    signal.signal(sig, prev)
 
     typer.echo(f"RTSP stream: {endpoint.redacted_url}")
     typer.echo(f"Actuator mode: {actuator_mode}")
     typer.echo(f"Safety Veto: {veto_status}")
     if received_signal is not None:
         typer.echo(f"Shutdown reason: {signal.Signals(received_signal).name}")
-    if interrupted_mid_pulse or summary is None:
-        typer.echo("Shutdown completed cleanly (interrupted during Deterrence Pulse).")
+    if interrupted_by_signal or summary is None:
+        typer.echo("Shutdown completed cleanly (interrupted by signal).")
         return
 
     typer.echo(f"Frames processed: {summary.frames_processed}")

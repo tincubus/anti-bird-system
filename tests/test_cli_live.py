@@ -553,3 +553,213 @@ def test_cli_run_handles_mid_pulse_signal_interrupted_error_and_actuator_error(
     assert "tapo-sec" not in failed.output
     assert err_events == ["startup_safe_off", "shutdown_off"]
     assert err_closed == [True]
+
+
+def test_cli_run_unconfirmed_off_signal_exits_nonzero_with_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("RTSP_USERNAME", "u")
+    monkeypatch.setenv("RTSP_PASSWORD", "rtsp-sec")
+    monkeypatch.setenv("TAPO_USERNAME", "tu")
+    monkeypatch.setenv("TAPO_PASSWORD", "tapo-sec")
+    config_file = _write_config(
+        tmp_path,
+        "camera:\n  host: 192.168.1.25\nactuator:\n  tapo_host: 192.168.1.55\n",
+    )
+    bird = Detection(
+        label="bird",
+        confidence=0.9,
+        box=BoundingBox(x1=40.0, y1=40.0, x2=60.0, y2=60.0),
+    )
+    monkeypatch.setattr(
+        "anti_bird.cli._build_detector",
+        lambda _cfg: ScriptedDetector({0: (bird,), 1: (bird,)}),
+    )
+
+    closed: list[bool] = []
+    shutdowns: list[bool] = []
+
+    class _UnconfirmedOffActuator:
+        def startup_safe_off(self) -> None:
+            return None
+
+        def fire(self, _pulse: DeterrencePulse) -> None:
+            raise SignalInterruptedError(signal.SIGINT, off_confirmed=False)
+
+        def shutdown_off(self) -> None:
+            shutdowns.append(True)
+
+    monkeypatch.setattr(
+        "anti_bird.cli._build_tapo_actuator",
+        lambda _cfg, _creds: _UnconfirmedOffActuator(),
+    )
+    monkeypatch.setattr(
+        "anti_bird.cli._build_rtsp_source",
+        _make_scripted_rtsp_builder(2, closed_flag=closed),
+    )
+
+    result = CliRunner().invoke(app, ["run", "--config", str(config_file)])
+    assert result.exit_code == 128 + signal.SIGINT
+    assert "could not confirm off" in result.output.lower()
+    assert "rtsp-sec" not in result.output
+    assert "tapo-sec" not in result.output
+    assert closed == [True]
+    assert shutdowns == [True]
+
+
+@pytest.mark.parametrize("saved_handler", [signal.SIG_IGN, signal.SIG_DFL])
+def test_cli_run_restores_sig_ign_and_sig_dfl_handlers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, saved_handler: Any
+) -> None:
+    monkeypatch.setenv("RTSP_USERNAME", "u")
+    monkeypatch.setenv("RTSP_PASSWORD", "sec")
+    config_file = _write_config(tmp_path, "camera:\n  host: 192.168.1.25\n")
+    monkeypatch.setattr("anti_bird.cli._build_rtsp_source", _make_scripted_rtsp_builder(1))
+
+    original = signal.getsignal(signal.SIGTERM)
+    signal.signal(signal.SIGTERM, saved_handler)
+    try:
+        result = CliRunner().invoke(app, ["run", "--config", str(config_file), "--dry-run"])
+        assert signal.getsignal(signal.SIGTERM) == saved_handler
+    finally:
+        signal.signal(signal.SIGTERM, original)
+    assert result.exit_code == 0, result.output
+
+
+def test_cli_run_restores_handlers_and_closes_source_when_shutdown_fails_before_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("RTSP_USERNAME", "u")
+    monkeypatch.setenv("RTSP_PASSWORD", "rtsp-sec")
+    monkeypatch.setenv("TAPO_USERNAME", "tu")
+    monkeypatch.setenv("TAPO_PASSWORD", "tapo-sec")
+    config_file = _write_config(
+        tmp_path,
+        "camera:\n  host: 192.168.1.25\nactuator:\n  tapo_host: 192.168.1.55\n",
+    )
+
+    class _ExplodingShutdownActuator:
+        def startup_safe_off(self) -> None:
+            return None
+
+        def fire(self, _pulse: DeterrencePulse) -> None:
+            return None
+
+        def shutdown_off(self) -> None:
+            raise ActuatorConnectionError("shutdown failed safely")
+
+    def _boom_source(*_args: Any, **_kwargs: Any) -> Any:
+        raise OSError("failed to build source")
+
+    monkeypatch.setattr(
+        "anti_bird.cli._build_tapo_actuator",
+        lambda _cfg, _creds: _ExplodingShutdownActuator(),
+    )
+    monkeypatch.setattr("anti_bird.cli._build_rtsp_source", _boom_source)
+
+    def _custom_prev(_s: int, _f: FrameType | None) -> None:
+        return None
+
+    saved = signal.getsignal(signal.SIGTERM)
+    signal.signal(signal.SIGTERM, _custom_prev)
+    try:
+        result = CliRunner().invoke(app, ["run", "--config", str(config_file)])
+        assert signal.getsignal(signal.SIGTERM) is _custom_prev
+    finally:
+        signal.signal(signal.SIGTERM, saved)
+
+    assert result.exit_code == 1
+    assert "failed to build source" in result.output.lower()
+
+
+def test_cli_run_handles_stream_errors_and_disabled_veto_with_flag(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from anti_bird.adapters.rtsp_source import RtspStreamError
+
+    monkeypatch.setenv("RTSP_USERNAME", "u")
+    monkeypatch.setenv("RTSP_PASSWORD", "rtsp-sec")
+    config_file = _write_config(
+        tmp_path,
+        "camera:\n  host: 192.168.1.25\nsafety_veto:\n  enabled: false\n",
+    )
+    monkeypatch.setattr("anti_bird.cli._build_rtsp_source", _make_scripted_rtsp_builder(1))
+
+    disabled_run = CliRunner().invoke(
+        app, ["run", "--config", str(config_file), "--dry-run", "--no-veto"]
+    )
+    assert disabled_run.exit_code == 0, disabled_run.output
+    assert "Safety Veto: disabled\n" in disabled_run.output
+    assert "--no-veto" not in disabled_run.output
+
+    def _make_raising_source(exc: Exception) -> Any:
+        class _RaisingSource:
+            def frames(self) -> Any:
+                raise exc
+                yield  # pragma: no cover
+
+            def close(self) -> None:
+                return None
+
+        return lambda *_args, **_kwargs: _RaisingSource()
+
+    for exc in (RtspStreamError("stream timed out"), OSError("network dropped")):
+        monkeypatch.setattr("anti_bird.cli._build_rtsp_source", _make_raising_source(exc))
+        failed = CliRunner().invoke(app, ["run", "--config", str(config_file), "--dry-run"])
+        assert failed.exit_code == 1
+        assert str(exc) in failed.output
+        assert "rtsp-sec" not in failed.output
+
+
+def test_cli_snapshot_handles_directory_output_and_missing_env_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("RTSP_USERNAME", "u")
+    monkeypatch.setenv("RTSP_PASSWORD", "snap-sec")
+    config_file = _write_config(tmp_path, "camera:\n  host: 192.168.1.25\n")
+    runner = CliRunner()
+
+    missing_env = runner.invoke(
+        app,
+        [
+            "snapshot",
+            "--config",
+            str(config_file),
+            "--output",
+            str(tmp_path / "out.png"),
+            "--env-file",
+            str(tmp_path / "nope.env"),
+        ],
+    )
+    assert missing_env.exit_code == 1
+    assert "not found" in missing_env.output.lower()
+    assert "snap-sec" not in missing_env.output
+
+    out_dir = tmp_path / "existing_dir.png"
+    out_dir.mkdir()
+    cap = _SingleShotCapture(np.zeros((64, 64, 3), dtype=np.uint8))
+
+    def _ok_source(
+        config: AppConfig,
+        endpoint: RtspEndpoint,
+        clock: Clock,
+        stop_event: threading.Event,
+        on_error: StreamErrorCallback,
+    ) -> RtspFrameSource:
+        return RtspFrameSource(
+            endpoint=endpoint,
+            config=config.camera,
+            clock=clock,
+            capture_factory=lambda _url: cap,
+            stop_event=stop_event,
+            on_error=on_error,
+        )
+
+    monkeypatch.setattr("anti_bird.cli._build_rtsp_source", _ok_source)
+    dir_result = runner.invoke(
+        app,
+        ["snapshot", "--config", str(config_file), "--output", str(out_dir)],
+    )
+    assert dir_result.exit_code == 1
+    assert "unable to write" in dir_result.output.lower()
+    assert "snap-sec" not in dir_result.output

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import re
 from datetime import datetime, time
 from pathlib import Path
@@ -138,6 +139,12 @@ def _reject_bool_numeric(value: object) -> object:
     return value
 
 
+def _reject_non_int(value: object, message: str) -> object:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(message)
+    return value
+
+
 class DetectorConfig(_StrictModel):
     """ONNX YOLO detector model, threshold, and class mapping configuration."""
 
@@ -168,9 +175,7 @@ class DetectorConfig(_StrictModel):
     @field_validator("input_size", mode="before")
     @classmethod
     def _reject_non_int_input_size(cls, value: object) -> object:
-        if isinstance(value, bool) or not isinstance(value, int):
-            raise ValueError("input_size must be a positive integer.")
-        return value
+        return _reject_non_int(value, "input_size must be a positive integer.")
 
     @field_validator("confidence_threshold", "iou_threshold", mode="before")
     @classmethod
@@ -274,6 +279,25 @@ def _validate_host(value: object, field_name: str) -> str | None:
             f"{field_name} must be a bare IP address or hostname without credentials, "
             "URL scheme, or path."
         )
+    if stripped.startswith("[") or stripped.endswith("]") or "[" in stripped or "]" in stripped:
+        if not (stripped.startswith("[") and stripped.endswith("]")):
+            raise ValueError(f"{field_name} contains invalid bracket notation.")
+        inner = stripped[1:-1]
+        try:
+            ipaddress.IPv6Address(inner)
+        except ValueError:
+            raise ValueError(
+                f"{field_name} must be a valid bare hostname, IPv4, or IPv6 address."
+            ) from None
+        return inner
+    if ":" in stripped:
+        try:
+            ipaddress.IPv6Address(stripped)
+        except ValueError:
+            raise ValueError(
+                f"{field_name} must be a valid bare hostname, IPv4, or IPv6 address "
+                "(without port or credentials)."
+            ) from None
     return stripped
 
 
@@ -296,9 +320,7 @@ class CameraConfig(_StrictModel):
     @field_validator("port", mode="before")
     @classmethod
     def _reject_non_int_port(cls, value: object) -> object:
-        if isinstance(value, bool) or not isinstance(value, int):
-            raise ValueError("port must be an integer between 1 and 65535.")
-        return value
+        return _reject_non_int(value, "port must be an integer between 1 and 65535.")
 
     @field_validator("stream_path", mode="before")
     @classmethod

@@ -68,9 +68,9 @@ def test_rtsp_source_drains_stale_frames_and_keeps_capture_owner_thread_safe() -
             if 1 <= self._index <= 4:
                 val = self._index * 10
                 self._index += 1
-                if self._index == 5:
-                    backlog_loaded.set()
                 return True, _frame_image(val)
+            # Reaching the next read guarantees frame 40 was already recorded in the mailbox.
+            backlog_loaded.set()
             release_tail.wait(timeout=2.0)
             return False, None
 
@@ -109,8 +109,6 @@ def test_rtsp_source_drains_stale_frames_and_keeps_capture_owner_thread_safe() -
             if len(received) == 1:
                 first_delivered.set()
                 assert backlog_loaded.wait(timeout=2.0)
-                # Give reader thread a moment to settle latest frame into mailbox.
-                threading.Event().wait(0.02)
                 clock.advance(0.05)
             else:
                 break
@@ -292,7 +290,21 @@ def test_rtsp_source_watchdog_recovers_from_hung_capture_and_ignores_backwards_c
         call_count += 1
         return _HungThenHealthyCapture(is_hung=(call_count == 1))
 
-    clock = VirtualClock(start_wall=datetime(2026, 12, 30, 9, 0, 0), start_monotonic=10.0)
+    backward_polled = threading.Event()
+    backward_active = threading.Event()
+    backward_polls = 0
+
+    class _PollingClock(VirtualClock):
+        def monotonic(self) -> float:
+            nonlocal backward_polls
+            value = super().monotonic()
+            if backward_active.is_set():
+                backward_polls += 1
+                if backward_polls >= 2:
+                    backward_polled.set()
+            return value
+
+    clock = _PollingClock(start_wall=datetime(2026, 12, 30, 9, 0, 0), start_monotonic=10.0)
     config = CameraConfig(
         host="192.168.1.25",
         sample_fps=100.0,
@@ -315,7 +327,8 @@ def test_rtsp_source_watchdog_recovers_from_hung_capture_and_ignores_backwards_c
         assert hung_started.wait(timeout=2.0)
         # Non-monotonic backwards jump must NOT trip watchdog.
         clock.advance_monotonic_only(-3.0)
-        threading.Event().wait(0.08)
+        backward_active.set()
+        assert backward_polled.wait(timeout=2.0)
         assert not errors
         # Jump past stale_frame_timeout_seconds to trigger watchdog recovery.
         clock.advance_monotonic_only(6.0)
@@ -509,22 +522,416 @@ def test_rtsp_source_read_one_succeeds_times_out_and_validates_timeout() -> None
     secret_pw = "read-one-secret"
     secret_url = f"rtsp://cam:{secret_pw}@192.168.1.25:554/stream2"
     redacted_url = "rtsp://***:***@192.168.1.25:554/stream2"
+    timeout_clock = VirtualClock(start_wall=datetime(2026, 12, 30, 9, 0, 0), start_monotonic=0.0)
+    wait_calls: list[float] = []
+    factory_calls = 0
+
+    def _advancing_wait(delay: float) -> bool:
+        wait_calls.append(delay)
+        timeout_clock.advance_monotonic_only(delay)
+        return False
+
+    def _always_fail(_url: str) -> _RepeatingFrameCapture:
+        nonlocal factory_calls
+        factory_calls += 1
+        raise RuntimeError(secret_url)
+
     timeout_source = RtspFrameSource(
         endpoint=_endpoint(secret_url, redacted_url),
         config=CameraConfig(
             host="192.168.1.25",
             reconnect_initial_seconds=0.5,
             reconnect_max_seconds=1.0,
+            stale_frame_timeout_seconds=10.0,
         ),
-        clock=clock,
-        capture_factory=lambda _url: (_ for _ in ()).throw(RuntimeError(secret_url)),
+        clock=timeout_clock,
+        capture_factory=_always_fail,
+        wait_fn=_advancing_wait,
     )
     with pytest.raises(RtspStreamError) as exc_info:
         timeout_source.read_one(timeout_seconds=0.1)
     assert redacted_url in str(exc_info.value)
     assert secret_pw not in str(exc_info.value)
     assert secret_url not in str(exc_info.value)
+    assert factory_calls >= 1
+
+    # Calling read_one() on an already-closed source must raise immediately.
+    with pytest.raises(RtspStreamError, match="closed"):
+        timeout_source.read_one(timeout_seconds=1.0)
 
     for bad_timeout in (0.0, -1.0, float("nan"), float("inf")):
         with pytest.raises(ValueError, match="timeout_seconds"):
             timeout_source.read_one(timeout_seconds=bad_timeout)
+
+
+def test_rtsp_source_read_one_respects_deadline_without_overrunning_watchdog() -> None:
+    clock = VirtualClock(start_wall=datetime(2026, 12, 30, 9, 0, 0), start_monotonic=0.0)
+    hung_started = threading.Event()
+    unblock = threading.Event()
+    factory_calls = 0
+    errors: list[str] = []
+    waits: list[float] = []
+
+    class _HungCapture:
+        def isOpened(self) -> bool:  # noqa: N802
+            return True
+
+        def read(self) -> tuple[bool, NDArray[np.uint8] | None]:
+            hung_started.set()
+            unblock.wait(timeout=2.0)
+            return False, None
+
+        def release(self) -> None:
+            return None
+
+    def _factory(_url: str) -> _HungCapture:
+        nonlocal factory_calls
+        factory_calls += 1
+        return _HungCapture()
+
+    def _wait_advancing_clock(delay: float) -> bool:
+        waits.append(delay)
+        clock.advance_monotonic_only(delay)
+        return False
+
+    source = RtspFrameSource(
+        endpoint=_endpoint(),
+        config=CameraConfig(
+            host="192.168.1.25",
+            reconnect_initial_seconds=5.0,
+            reconnect_max_seconds=30.0,
+            stale_frame_timeout_seconds=1.0,
+        ),
+        clock=clock,
+        capture_factory=_factory,
+        on_error=errors.append,
+        wait_fn=_wait_advancing_clock,
+    )
+
+    def _expire_clock() -> None:
+        assert hung_started.wait(timeout=2.0)
+        clock.advance_monotonic_only(1.5)
+
+    advancer = threading.Thread(target=_expire_clock, daemon=True)
+    advancer.start()
+    try:
+        with pytest.raises(RtspStreamError):
+            source.read_one(timeout_seconds=1.2)
+    finally:
+        unblock.set()
+        source.close()
+        advancer.join(timeout=2.0)
+
+    # Deadline (1.2s) already expired before watchdog could spawn a second capture.
+    assert factory_calls == 1
+    assert waits == []
+
+
+def test_rtsp_source_caps_retired_threads_on_repeated_watchdog_trips() -> None:
+    unblock = threading.Event()
+    started_count = 0
+    started_lock = threading.Lock()
+    first_started = threading.Event()
+    second_started = threading.Event()
+    third_poll_after_cap = threading.Event()
+    cap_message_seen = threading.Event()
+    errors: list[str] = []
+
+    class _AlwaysHungCapture:
+        def isOpened(self) -> bool:  # noqa: N802
+            return True
+
+        def read(self) -> tuple[bool, NDArray[np.uint8] | None]:
+            nonlocal started_count
+            with started_lock:
+                started_count += 1
+                if started_count == 1:
+                    first_started.set()
+                elif started_count == 2:
+                    second_started.set()
+            unblock.wait(timeout=3.0)
+            return False, None
+
+        def release(self) -> None:
+            return None
+
+    clock = VirtualClock(start_wall=datetime(2026, 12, 30, 9, 0, 0), start_monotonic=0.0)
+
+    def _on_error(msg: str) -> None:
+        errors.append(msg)
+        if "retired-thread cap" in msg:
+            cap_message_seen.set()
+
+    def _wait_and_signal(_delay: float) -> bool:
+        return False
+
+    source = RtspFrameSource(
+        endpoint=_endpoint(),
+        config=CameraConfig(
+            host="192.168.1.25",
+            reconnect_initial_seconds=0.01,
+            reconnect_max_seconds=0.01,
+            stale_frame_timeout_seconds=1.0,
+        ),
+        clock=clock,
+        capture_factory=lambda _url: _AlwaysHungCapture(),
+        on_error=_on_error,
+        wait_fn=_wait_and_signal,
+    )
+
+    def _drive_trips() -> None:
+        assert first_started.wait(timeout=2.0)
+        # Trip watchdog -> retires gen 1 (retired=1) and spawns gen 2.
+        clock.advance_monotonic_only(2.0)
+        assert second_started.wait(timeout=2.0)
+        # Trip watchdog again -> gen 2 retired (retired=2 == cap), must NOT spawn gen 3.
+        clock.advance_monotonic_only(2.0)
+        assert cap_message_seen.wait(timeout=2.0)
+        # Trip watchdog a third time to prove cap holds and no duplicate spam/spawn happens.
+        clock.advance_monotonic_only(2.0)
+        third_poll_after_cap.set()
+        source.close()
+
+    driver = threading.Thread(target=_drive_trips, daemon=True)
+    driver.start()
+    try:
+        assert list(source.frames()) == []
+    finally:
+        unblock.set()
+        source.close()
+        driver.join(timeout=2.0)
+
+    assert third_poll_after_cap.is_set()
+    assert started_count == 2
+    assert sum("retired-thread cap" in msg for msg in errors) == 1
+    assert all("super-secret-pw" not in msg for msg in errors)
+
+
+def test_rtsp_source_skips_consumer_watchdog_during_backoff_sleep() -> None:
+    in_backoff = threading.Event()
+    release_backoff = threading.Event()
+    backoff_polls = 0
+    backoff_polled = threading.Event()
+    errors: list[str] = []
+    factory_calls = 0
+
+    class _PollingClock(VirtualClock):
+        def monotonic(self) -> float:
+            nonlocal backoff_polls
+            val = super().monotonic()
+            if in_backoff.is_set():
+                backoff_polls += 1
+                if backoff_polls >= 3:
+                    backoff_polled.set()
+            return val
+
+    clock_obj = _PollingClock(start_wall=datetime(2026, 12, 30, 9, 0, 0), start_monotonic=0.0)
+
+    def _wait_fn(delay: float) -> bool:
+        if delay >= 1.0:
+            in_backoff.set()
+            release_backoff.wait(timeout=2.0)
+        return False
+
+    class _HealthyCapture:
+        def isOpened(self) -> bool:  # noqa: N802
+            return True
+
+        def read(self) -> tuple[bool, NDArray[np.uint8] | None]:
+            return True, _frame_image(66)
+
+        def release(self) -> None:
+            return None
+
+    def _factory(_url: str) -> _HealthyCapture:
+        nonlocal factory_calls
+        factory_calls += 1
+        if factory_calls == 1:
+            raise RuntimeError("transient outage")
+        return _HealthyCapture()
+
+    source = RtspFrameSource(
+        endpoint=_endpoint(),
+        config=CameraConfig(
+            host="192.168.1.25",
+            reconnect_initial_seconds=30.0,
+            reconnect_max_seconds=30.0,
+            stale_frame_timeout_seconds=10.0,
+        ),
+        clock=clock_obj,
+        capture_factory=_factory,
+        on_error=errors.append,
+        wait_fn=_wait_fn,
+    )
+
+    def _advance_during_backoff() -> None:
+        assert in_backoff.wait(timeout=2.0)
+        # Advance past stale_frame_timeout_seconds while reader is legitimately sleeping backoff.
+        clock_obj.advance_monotonic_only(25.0)
+        assert backoff_polled.wait(timeout=2.0)
+        release_backoff.set()
+
+    driver = threading.Thread(target=_advance_during_backoff, daemon=True)
+    driver.start()
+    try:
+        frame = next(source.frames())
+        assert int(frame.image[0, 0, 0]) == 66
+    finally:
+        release_backoff.set()
+        source.close()
+        driver.join(timeout=2.0)
+
+    assert factory_calls == 2
+    assert not any("stale-frame watchdog" in msg for msg in errors)
+
+
+def test_rtsp_source_rejects_invalid_frame_shapes_and_survives_raising_on_error() -> None:
+    calls = 0
+    done = threading.Event()
+
+    class _BadShapeThenGoodCapture:
+        def __init__(self, payload: NDArray[np.uint8]) -> None:
+            self._payload = payload
+            self._sent = False
+
+        def isOpened(self) -> bool:  # noqa: N802
+            return True
+
+        def read(self) -> tuple[bool, NDArray[np.uint8] | None]:
+            if not self._sent:
+                self._sent = True
+                return True, self._payload
+            done.wait(timeout=2.0)
+            return False, None
+
+        def release(self) -> None:
+            return None
+
+    bad_payloads = (
+        np.zeros((4,), dtype=np.uint8),  # 1D
+        np.zeros((1, 4, 4, 3), dtype=np.uint8),  # 4D
+        np.zeros((4, 4, 2), dtype=np.uint8),  # 2 channels
+    )
+    error_calls = 0
+
+    def _raising_on_error(_msg: str) -> None:
+        nonlocal error_calls
+        error_calls += 1
+        raise RuntimeError("broken stderr pipe")
+
+    def _factory(_url: str) -> _BadShapeThenGoodCapture:
+        nonlocal calls
+        idx = calls
+        calls += 1
+        if idx < len(bad_payloads):
+            return _BadShapeThenGoodCapture(bad_payloads[idx])
+        return _BadShapeThenGoodCapture(_frame_image(91))
+
+    clock = VirtualClock(start_wall=datetime(2026, 12, 30, 9, 0, 0), start_monotonic=0.0)
+    source = RtspFrameSource(
+        endpoint=_endpoint(),
+        config=CameraConfig(
+            host="192.168.1.25",
+            reconnect_initial_seconds=0.01,
+            reconnect_max_seconds=0.05,
+        ),
+        clock=clock,
+        capture_factory=_factory,
+        on_error=_raising_on_error,
+        wait_fn=lambda _d: False,
+    )
+    try:
+        frame = next(source.frames())
+        assert int(frame.image[0, 0, 0]) == 91
+    finally:
+        done.set()
+        source.close()
+
+    assert calls == 4
+    assert error_calls == 3
+
+
+def test_rtsp_source_handles_backwards_clock_jump_during_sample_pacing() -> None:
+    first_seen = threading.Event()
+    done = threading.Event()
+    waits: list[float] = []
+
+    class _TwoFrameCapture:
+        def __init__(self) -> None:
+            self._sent = 0
+
+        def isOpened(self) -> bool:  # noqa: N802
+            return True
+
+        def read(self) -> tuple[bool, NDArray[np.uint8] | None]:
+            if self._sent == 0:
+                self._sent += 1
+                return True, _frame_image(11)
+            if self._sent == 1:
+                assert first_seen.wait(timeout=2.0)
+                self._sent += 1
+                return True, _frame_image(22)
+            done.wait(timeout=2.0)
+            return False, None
+
+        def release(self) -> None:
+            return None
+
+    clock = VirtualClock(start_wall=datetime(2026, 12, 30, 9, 0, 0), start_monotonic=10.0)
+    source = RtspFrameSource(
+        endpoint=_endpoint(),
+        config=CameraConfig(host="192.168.1.25", sample_fps=2.0),
+        clock=clock,
+        capture_factory=lambda _url: _TwoFrameCapture(),
+        wait_fn=_make_wait_recorder(waits),
+    )
+    received: list[int] = []
+    try:
+        for frame in source.frames():
+            received.append(int(frame.image[0, 0, 0]))
+            if len(received) == 1:
+                clock.advance_monotonic_only(-5.0)
+                first_seen.set()
+            else:
+                break
+    finally:
+        first_seen.set()
+        done.set()
+        source.close()
+
+    assert received == [11, 22]
+    assert waits == []
+
+
+def test_open_cv2_capture_sets_buffer_and_timeout_properties(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import cv2
+
+    from anti_bird.adapters.rtsp_source import _open_cv2_capture
+
+    props: list[tuple[int, float]] = []
+
+    class _FakeCv2Cap:
+        def set(self, prop: int, value: float) -> bool:
+            props.append((prop, value))
+            return True
+
+        def isOpened(self) -> bool:  # noqa: N802
+            return True
+
+        def read(self) -> tuple[bool, None]:
+            return False, None
+
+        def release(self) -> None:
+            return None
+
+    monkeypatch.setattr(cv2, "VideoCapture", lambda _url: _FakeCv2Cap())
+    cap = _open_cv2_capture("rtsp://example/stream2", timeout_ms=4500)
+    assert cap.isOpened() is True
+    prop_dict = dict(props)
+    assert prop_dict[cv2.CAP_PROP_BUFFERSIZE] == 1
+    if hasattr(cv2, "CAP_PROP_OPEN_TIMEOUT_MSEC"):
+        assert prop_dict[cv2.CAP_PROP_OPEN_TIMEOUT_MSEC] == 4500
+    if hasattr(cv2, "CAP_PROP_READ_TIMEOUT_MSEC"):
+        assert prop_dict[cv2.CAP_PROP_READ_TIMEOUT_MSEC] == 4500

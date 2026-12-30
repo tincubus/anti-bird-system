@@ -91,3 +91,25 @@ def test_annotate_frame_rejects_empty_wrong_dtype_and_invalid_channels() -> None
     for bad in bad_images:
         with pytest.raises(ValueError):
             annotate_frame(bad, zone)  # type: ignore[arg-type]
+
+
+def test_annotate_frame_handles_1x1_and_read_only_arrays() -> None:
+    one_by_one = np.zeros((1, 1, 3), dtype=np.uint8)
+    one_by_one_zone = Polygon(
+        vertices=(Point(x=0.0, y=0.0), Point(x=0.0, y=0.0), Point(x=0.0, y=0.0))
+    )
+    det = Detection(
+        label="bird",
+        confidence=0.9,
+        box=BoundingBox(x1=0.0, y1=0.0, x2=0.0, y2=0.0),
+    )
+    out_1x1 = annotate_frame(one_by_one, one_by_one_zone, detections=(det,))
+    assert out_1x1.shape == (1, 1, 3)
+    assert out_1x1.dtype == np.uint8
+
+    readonly = np.zeros((120, 160, 3), dtype=np.uint8)
+    readonly.flags.writeable = False
+    out_ro = annotate_frame(readonly, _zone(), detections=(det,))
+    assert out_ro.shape == (120, 160, 3)
+    assert out_ro.flags.writeable is True
+    assert np.any(out_ro[20, 60] != 0)

@@ -24,6 +24,7 @@ WaitFn = Callable[[float], bool]
 _DEFAULT_POLL_INTERVAL_SECONDS = 0.05
 _CLOSE_JOIN_TIMEOUT_SECONDS = 2.0
 _MAX_BACKOFF_EXPONENT = 60
+_MAX_RETIRED_THREADS = 2
 
 
 class RtspStreamError(RuntimeError):
@@ -68,21 +69,26 @@ class _Cv2CaptureAdapter:
         self._capture.release()
 
 
-def _open_cv2_capture(url: str) -> VideoCaptureProtocol:
-    capture = cv2.VideoCapture(url)
-    buffer_prop = getattr(cv2, "CAP_PROP_BUFFERSIZE", None)
-    if buffer_prop is not None:
+def _set_capture_prop_best_effort(capture: cv2.VideoCapture, prop_name: str, value: float) -> None:
+    prop = getattr(cv2, prop_name, None)
+    if prop is not None:
         with contextlib.suppress(Exception):
-            capture.set(buffer_prop, 1)
+            capture.set(prop, value)
+
+
+def _open_cv2_capture(url: str, *, timeout_ms: int | None = None) -> VideoCaptureProtocol:
+    capture = cv2.VideoCapture(url)
+    _set_capture_prop_best_effort(capture, "CAP_PROP_BUFFERSIZE", 1)
+    if timeout_ms is not None:
+        _set_capture_prop_best_effort(capture, "CAP_PROP_OPEN_TIMEOUT_MSEC", timeout_ms)
+        _set_capture_prop_best_effort(capture, "CAP_PROP_READ_TIMEOUT_MSEC", timeout_ms)
     return _Cv2CaptureAdapter(capture)
 
 
 def _is_valid_frame(image: object) -> bool:
-    return (
-        isinstance(image, np.ndarray)
-        and image.size > 0
-        and image.dtype == np.uint8
-    )
+    if not isinstance(image, np.ndarray) or image.size == 0 or image.dtype != np.uint8:
+        return False
+    return image.ndim == 2 or (image.ndim == 3 and image.shape[2] in (1, 3, 4))
 
 
 class RtspFrameSource:
@@ -94,7 +100,7 @@ class RtspFrameSource:
         config: CameraConfig,
         clock: Clock,
         *,
-        capture_factory: VideoCaptureFactory = _open_cv2_capture,
+        capture_factory: VideoCaptureFactory | None = None,
         on_error: StreamErrorCallback | None = None,
         wait_fn: WaitFn | None = None,
         stop_event: threading.Event | None = None,
@@ -102,7 +108,13 @@ class RtspFrameSource:
         self._endpoint = endpoint
         self._config = config
         self._clock = clock
-        self._capture_factory = capture_factory
+        if capture_factory is None:
+            timeout_ms = int(max(1, config.stale_frame_timeout_seconds * 1000))
+            self._capture_factory: VideoCaptureFactory = lambda url: _open_cv2_capture(
+                url, timeout_ms=timeout_ms
+            )
+        else:
+            self._capture_factory = capture_factory
         self._on_error = on_error
         self._wait_fn = wait_fn
         self._stop_event = stop_event if stop_event is not None else threading.Event()
@@ -116,6 +128,9 @@ class RtspFrameSource:
         self._generation: int = 0
         self._active_gen_stop: threading.Event | None = None
         self._reader_thread: threading.Thread | None = None
+        self._retired_entries: list[tuple[threading.Event, threading.Thread]] = []
+        self._cap_error_emitted: bool = False
+        self._backoff_generations: set[int] = set()
         self._closed: bool = False
 
     def _emit_error(self, message: str) -> None:
@@ -132,6 +147,30 @@ class RtspFrameSource:
 
     def _should_stop(self, gen_stop: threading.Event) -> bool:
         return self._closed or self._stop_event.is_set() or gen_stop.is_set()
+
+    def _prune_retired_locked(self) -> None:
+        self._retired_entries = [
+            (stop_ev, thread) for stop_ev, thread in self._retired_entries if thread.is_alive()
+        ]
+        if len(self._retired_entries) < _MAX_RETIRED_THREADS:
+            self._cap_error_emitted = False
+
+    def _format_watchdog_message(self, elapsed: float, delay: float) -> str:
+        return (
+            f"RTSP stale-frame watchdog triggered for {self._endpoint.redacted_url} "
+            f"after {elapsed:.1f}s without fresh frames; reconnecting in {delay:.1f}s."
+        )
+
+    def _evaluate_watchdog_locked(self, now_mono: float) -> tuple[float, float] | None:
+        elapsed = now_mono - self._last_fresh_monotonic
+        if elapsed < 0.0:
+            self._last_fresh_monotonic = now_mono
+            return None
+        if elapsed < self._config.stale_frame_timeout_seconds:
+            return None
+        delay = self._next_backoff_locked()
+        self._last_fresh_monotonic = now_mono
+        return elapsed, delay
 
     def _wait_interruptible(self, delay: float, gen_stop: threading.Event | None) -> bool:
         if delay <= 0.0:
@@ -170,7 +209,13 @@ class RtspFrameSource:
 
     def _ensure_started(self) -> None:
         with self._cond:
-            if self._reader_thread is None and not self._closed and not self._stop_event.is_set():
+            self._prune_retired_locked()
+            if (
+                self._reader_thread is None
+                and not self._closed
+                and not self._stop_event.is_set()
+                and len(self._retired_entries) < _MAX_RETIRED_THREADS
+            ):
                 self._start_reader_locked(reset_watchdog=True)
 
     def _next_backoff_locked(self) -> float:
@@ -208,18 +253,11 @@ class RtspFrameSource:
         with self._cond:
             if generation != self._generation or self._should_stop(gen_stop):
                 return None
-            elapsed = now_mono - self._last_fresh_monotonic
-            if elapsed < 0.0:
-                self._last_fresh_monotonic = now_mono
-                return None
-            if elapsed < self._config.stale_frame_timeout_seconds:
-                return None
-            delay = self._next_backoff_locked()
-            self._last_fresh_monotonic = now_mono
-        self._emit_error(
-            f"RTSP stale-frame watchdog triggered for {self._endpoint.redacted_url} "
-            f"after {elapsed:.1f}s without fresh frames; reconnecting in {delay:.1f}s."
-        )
+            tripped = self._evaluate_watchdog_locked(now_mono)
+        if tripped is None:
+            return None
+        elapsed, delay = tripped
+        self._emit_error(self._format_watchdog_message(elapsed, delay))
         return delay
 
     def _report_reconnect(
@@ -270,10 +308,16 @@ class RtspFrameSource:
 
             if self._should_stop(gen_stop):
                 return
-            if reconnect_delay is not None and self._wait_interruptible(
-                reconnect_delay, gen_stop
-            ):
-                return
+            if reconnect_delay is not None:
+                with self._cond:
+                    self._backoff_generations.add(generation)
+                try:
+                    stopped = self._wait_interruptible(reconnect_delay, gen_stop)
+                finally:
+                    with self._cond:
+                        self._backoff_generations.discard(generation)
+                if stopped:
+                    return
             with self._cond:
                 if generation == self._generation and not self._should_stop(gen_stop):
                     self._last_fresh_monotonic = self._clock.monotonic()
@@ -306,35 +350,72 @@ class RtspFrameSource:
             return self._report_reconnect(generation, gen_stop, "empty or invalid frame")
         return None
 
-    def _handle_consumer_watchdog(self, last_seen_gen: int) -> bool:
-        """Retire a hung reader generation if stale timeout elapsed; return True if tripped."""
+    def _handle_consumer_watchdog(
+        self,
+        last_seen_gen: int,
+        *,
+        max_wait_seconds: float | None = None,
+    ) -> bool:
+        """Retire a hung reader generation if stale timeout elapsed; cap live retired threads."""
         now_mono = self._clock.monotonic()
         with self._cond:
             if self._closed or self._stop_event.is_set():
                 return False
+            self._prune_retired_locked()
+            if self._reader_thread is None:
+                if len(self._retired_entries) < _MAX_RETIRED_THREADS:
+                    self._start_reader_locked(reset_watchdog=True)
+                    return True
+                return False
             if self._generation != last_seen_gen:
                 return False
-            elapsed = now_mono - self._last_fresh_monotonic
-            if elapsed < 0.0:
-                self._last_fresh_monotonic = now_mono
+            if self._generation in self._backoff_generations:
                 return False
-            if elapsed < self._config.stale_frame_timeout_seconds:
+            tripped = self._evaluate_watchdog_locked(now_mono)
+            if tripped is None:
                 return False
+
             old_stop = self._active_gen_stop
+            old_thread = self._reader_thread
             if old_stop is not None:
                 old_stop.set()
+            if old_stop is not None and old_thread is not None and old_thread.is_alive():
+                self._retired_entries.append((old_stop, old_thread))
+            self._active_gen_stop = None
+            self._reader_thread = None
             self._generation += 1
-            delay = self._next_backoff_locked()
-            self._last_fresh_monotonic = now_mono
+            self._prune_retired_locked()
+            at_cap = len(self._retired_entries) >= _MAX_RETIRED_THREADS
+            emit_cap = at_cap and not self._cap_error_emitted
+            if emit_cap:
+                self._cap_error_emitted = True
 
-        self._emit_error(
-            f"RTSP stale-frame watchdog triggered for {self._endpoint.redacted_url} "
-            f"after {elapsed:.1f}s without fresh frames; reconnecting in {delay:.1f}s."
-        )
-        if self._wait_interruptible(delay, None):
+        elapsed, delay = tripped
+        self._emit_error(self._format_watchdog_message(elapsed, delay))
+        if emit_cap:
+            self._emit_error(
+                f"RTSP stale-frame watchdog for {self._endpoint.redacted_url} reached "
+                f"retired-thread cap ({_MAX_RETIRED_THREADS}); "
+                "waiting for hung capture thread(s) to exit."
+            )
+        if at_cap:
+            return True
+
+        wait_delay = delay if max_wait_seconds is None else min(delay, max_wait_seconds)
+        if wait_delay <= 0.0:
+            return True
+        if self._wait_interruptible(wait_delay, None):
+            return True
+        if max_wait_seconds is not None and delay > max_wait_seconds:
             return True
         with self._cond:
-            if not self._closed and not self._stop_event.is_set():
+            self._prune_retired_locked()
+            if (
+                not self._closed
+                and not self._stop_event.is_set()
+                and self._reader_thread is None
+                and len(self._retired_entries) < _MAX_RETIRED_THREADS
+            ):
                 self._start_reader_locked(reset_watchdog=True)
         return True
 
@@ -354,12 +435,7 @@ class RtspFrameSource:
                     self._cond.wait(timeout=_DEFAULT_POLL_INTERVAL_SECONDS)
                     if self._closed or self._stop_event.is_set():
                         return
-                    if self._latest_sequence == last_yielded_seq:
-                        should_check_watchdog = True
-                    else:
-                        should_check_watchdog = False
-                else:
-                    should_check_watchdog = False
+                should_check_watchdog = self._latest_sequence == last_yielded_seq
 
             if should_check_watchdog:
                 self._handle_consumer_watchdog(current_gen)
@@ -390,24 +466,28 @@ class RtspFrameSource:
         """Grab the first valid live frame within timeout_seconds and close cleanly."""
         if not math.isfinite(timeout_seconds) or timeout_seconds <= 0.0:
             raise ValueError("timeout_seconds must be a finite positive number.")
+        with self._cond:
+            if self._closed:
+                raise RtspStreamError("RTSP frame source is closed.")
 
-        deadline = time.monotonic() + timeout_seconds
+        deadline = self._clock.monotonic() + timeout_seconds
         try:
             self._ensure_started()
             while True:
-                remaining = deadline - time.monotonic()
+                remaining = deadline - self._clock.monotonic()
                 with self._cond:
                     if self._latest_frame is not None:
                         return self._latest_frame
-                    if self._closed or self._stop_event.is_set():
-                        break
-                    if remaining <= 0.0:
+                    if self._closed or self._stop_event.is_set() or remaining <= 0.0:
                         break
                     current_gen = self._generation
                     self._cond.wait(timeout=min(remaining, _DEFAULT_POLL_INTERVAL_SECONDS))
                     if self._latest_frame is not None:
                         return self._latest_frame
-                self._handle_consumer_watchdog(current_gen)
+                remaining = deadline - self._clock.monotonic()
+                if remaining <= 0.0:
+                    break
+                self._handle_consumer_watchdog(current_gen, max_wait_seconds=remaining)
         finally:
             self.close()
 
@@ -417,14 +497,30 @@ class RtspFrameSource:
         )
 
     def close(self) -> None:
-        """Stop the reader thread and wake any waiters (idempotent)."""
+        """Stop active and retired reader threads within a bounded timeout (idempotent)."""
         with self._cond:
             self._closed = True
             self._stop_event.set()
+            threads: list[threading.Thread] = []
             if self._active_gen_stop is not None:
                 self._active_gen_stop.set()
-            thread = self._reader_thread
+            if self._reader_thread is not None:
+                threads.append(self._reader_thread)
+            for gen_stop, retired_thread in self._retired_entries:
+                gen_stop.set()
+                threads.append(retired_thread)
             self._reader_thread = None
+            self._active_gen_stop = None
+            self._retired_entries.clear()
+            self._backoff_generations.clear()
             self._cond.notify_all()
-        if thread is not None and thread is not threading.current_thread():
-            thread.join(timeout=_CLOSE_JOIN_TIMEOUT_SECONDS)
+
+        join_deadline = time.monotonic() + _CLOSE_JOIN_TIMEOUT_SECONDS
+        current = threading.current_thread()
+        for thread in threads:
+            if thread is current or not thread.is_alive():
+                continue
+            remaining = join_deadline - time.monotonic()
+            if remaining <= 0.0:
+                break
+            thread.join(timeout=remaining)

@@ -188,6 +188,35 @@ def test_load_tapo_credentials_raises_for_explicit_missing_env_file(tmp_path: Pa
             ("camuser", "p@ss", "rd"),
         ),
         (
+            "rtsp://camuser:1234/secret@192.168.1.25:554/stream2",
+            "rtsp://<redacted>",
+            ("camuser", "1234", "secret"),
+        ),
+        (
+            "rtsp://camuser:p?ss@192.168.1.25:554/stream2",
+            "rtsp://<redacted>",
+            ("camuser", "p?ss"),
+        ),
+        (
+            "rtsp://camuser:p#ss@192.168.1.25:554/stream2",
+            "rtsp://<redacted>",
+            ("camuser", "p#ss"),
+        ),
+        (
+            "rtsp://192.168.1.25:554/stream2?passwd=s1&user=s2&username=s3&auth=s4"
+            "&authorization=s5&access_token=s6&api_key=s7&apikey=s8&secret=s9"
+            "&sid=s10&sessionid=s11&sig=s12&ok=1",
+            "rtsp://192.168.1.25:554/stream2?passwd=***&user=***&username=***&auth=***"
+            "&authorization=***&access_token=***&api_key=***&apikey=***&secret=***"
+            "&sid=***&sessionid=***&sig=***&ok=1",
+            ("s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9", "s10", "s11", "s12"),
+        ),
+        (
+            "rtsp://192.168.1.25:554/stream2?password=sem1;token=sem2&ch=1;SIG=sem3#fragsecret",
+            "rtsp://192.168.1.25:554/stream2?password=***;token=***&ch=1;SIG=***#***",
+            ("sem1", "sem2", "sem3", "fragsecret"),
+        ),
+        (
             "rtsp://[bad-ipv6-secret",
             "rtsp://<redacted>",
             ("bad-ipv6-secret",),
@@ -239,6 +268,9 @@ def test_load_rtsp_endpoint_prefers_rtsp_url_and_validates_without_leaking() -> 
         "rtsp://",
         "rtsp://camuser:badsecret@192.168.1.25:99999/stream2",
         "rtsp://camuser:bad/secret@192.168.1.25:554/stream2",
+        "rtsp://camuser:1234/badsecret@192.168.1.25:554/stream2",
+        "rtsp://camuser:bad?secret@192.168.1.25:554/stream2",
+        "rtsp://camuser:bad#secret@192.168.1.25:554/stream2",
         "rtsp://camuser:badsecret@192.168.1.25:0/stream2",
         "not-even-a-url-badsecret",
     ):
@@ -246,6 +278,8 @@ def test_load_rtsp_endpoint_prefers_rtsp_url_and_validates_without_leaking() -> 
             load_rtsp_endpoint(CameraConfig(), environ={"RTSP_URL": bad_url})
         assert "badsecret" not in str(exc_info.value)
         assert "bad/secret" not in str(exc_info.value)
+        assert "bad?secret" not in str(exc_info.value)
+        assert "bad#secret" not in str(exc_info.value)
 
 
 def test_load_rtsp_endpoint_builds_encoded_url_from_camera_config_and_env() -> None:
