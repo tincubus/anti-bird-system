@@ -68,7 +68,7 @@ class DetectionPipeline:
             return None, None
         try:
             saved = self._snapshot_store.save_annotated(frame, event, detections)
-        except (OSError, RuntimeError) as exc:
+        except (OSError, RuntimeError, ValueError) as exc:
             return None, f"Snapshot write failed ({type(exc).__name__})."
         return (str(saved) if saved is not None else None), None
 

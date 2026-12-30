@@ -516,7 +516,6 @@ def test_snapshot_store_prunes_oldest_first_by_size_and_rejects_oversized_single
 
     # Budget holds strictly 2 snapshots of this size.
     budget_mb = (single_size * 2 + 512) / (1024.0 * 1024.0)
-    # New SnapshotStore instance at the same frozen timestamp must NOT overwrite `oldest`.
     store = SnapshotStore(
         SnapshotConfig(enabled=True, directory=snap_dir, max_age_days=30.0, max_total_mb=budget_mb),
         _test_zone(),
@@ -864,7 +863,11 @@ def test_pipeline_failing_event_sink_never_masks_actuator_error_or_skips_shutdow
 
 @pytest.mark.parametrize(
     "snap_exc",
-    [OSError("disk full secret-path"), RuntimeError("encode boom")],
+    [
+        OSError("disk full secret-path"),
+        RuntimeError("encode boom"),
+        ValueError("invalid frame dtype"),
+    ],
 )
 def test_pipeline_snapshot_failure_logs_error_and_continues_fire(
     tmp_path: Path, snap_exc: Exception
@@ -911,6 +914,79 @@ def test_pipeline_snapshot_failure_logs_error_and_continues_fire(
     assert records[0]["snapshot_path"] is None
     assert records[0]["error"] == f"Snapshot write failed ({type(snap_exc).__name__})."
     assert "secret-path" not in records[0]["error"]
+
+
+def test_pipeline_snapshot_cv2_error_wrapped_and_isolated(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = _pipeline_config(tmp_path, snapshots_enabled=True, max_activations_per_hour=2)
+    start = datetime(2026, 6, 1, 10, 0, 0, tzinfo=UTC)
+    clock = VirtualClock(start)
+    source = FakeFrameSource(clock, [(start, 0.0), (start + timedelta(seconds=1), 1.0)])
+    bird = Detection("bird", 0.9, BoundingBox(40.0, 40.0, 80.0, 80.0))
+    actuator = DryRunActuator()
+    event_sink = JsonlEventSink(cfg.observability.log_path, clock=clock)
+    store = SnapshotStore(cfg.observability.snapshots, cfg.protected_zone.to_polygon(), clock)
+
+    def _boom_encode(*_args: Any, **_kwargs: Any) -> Any:
+        raise cv2.error("raw opencv failure")
+
+    monkeypatch.setattr("anti_bird.observability.cv2.imencode", _boom_encode)
+
+    summary = DetectionPipeline(
+        config=cfg,
+        frame_source=source,
+        detector=ScriptedDetector({0: (bird,), 1: (bird,)}),
+        actuator=actuator,
+        clock=clock,
+        event_sink=event_sink,
+        snapshot_store=store,
+    ).run()
+
+    assert summary.pulses_fired == 1
+    assert len(actuator.recorded_pulses) == 1
+    records = _read_jsonl(cfg.observability.log_path)
+    assert [r["event"] for r in records] == ["trigger"]
+    assert records[0]["snapshot_path"] is None
+    assert records[0]["error"] == "Snapshot write failed (RuntimeError)."
+
+
+def test_snapshot_store_skips_dangling_symlink_and_emits_tz_aware_fallback_and_handles_broken_pipe(
+    tmp_path: Path,
+) -> None:
+    from anti_bird.cli import _make_stream_error_handler
+
+    snap_dir = tmp_path / "dangling"
+    snap_dir.mkdir()
+    clock = VirtualClock(datetime(2026, 6, 1, 12, 0, 0, tzinfo=UTC))
+    dangling = snap_dir / "20260601T120000_000000Z_trigger_000001.jpg"
+    os.symlink(tmp_path / "nonexistent_target.jpg", dangling)
+    store = SnapshotStore(
+        SnapshotConfig(enabled=True, directory=snap_dir, max_total_mb=10.0),
+        _test_zone(),
+        clock,
+    )
+    saved = store.save_annotated(
+        _textured_frame(clock, 0),
+        EventKind.TRIGGER,
+        (Detection("bird", 0.9, BoundingBox(30.0, 30.0, 70.0, 70.0)),),
+    )
+    assert saved is not None and saved != dangling
+    assert dangling.is_symlink()
+
+    log_path = tmp_path / "pipe.jsonl"
+    sink = JsonlEventSink(log_path, max_bytes=4096, backup_count=1)
+    sink.emit_error(EventKind.STREAM_ERROR, "fallback ts check")
+
+    def _broken_stderr(_msg: str) -> None:
+        raise BrokenPipeError("stderr closed")
+
+    handler = _make_stream_error_handler(_broken_stderr, sink)
+    handler("stream dropped on rtsp://u:sec@192.168.1.25:554/stream2")
+    records = _read_jsonl(log_path)
+    assert len(records) == 2
+    assert datetime.fromisoformat(records[0]["timestamp"]).tzinfo is not None
+    assert "rtsp://***:***@192.168.1.25:554/stream2" in records[1]["error"]
 
 
 def test_cli_replay_wires_event_log_and_opt_in_snapshots(

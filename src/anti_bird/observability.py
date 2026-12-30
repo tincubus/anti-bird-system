@@ -174,7 +174,7 @@ class JsonlEventSink:
         now = (
             timestamp
             if timestamp is not None
-            else (self._clock.now() if self._clock is not None else datetime.now())
+            else (self._clock.now() if self._clock is not None else datetime.now().astimezone())
         )
         self.emit(
             EventRecord(
@@ -266,7 +266,7 @@ class SnapshotStore:
         while True:
             self._sequence += 1
             candidate = directory / f"{ts_slug}_{event.value}_{self._sequence:06d}.jpg"
-            if not candidate.exists():
+            if not (candidate.exists() or candidate.is_symlink()):
                 return candidate
 
     def save_annotated(
@@ -280,11 +280,14 @@ class SnapshotStore:
             return None
 
         annotated = annotate_frame(frame.image, self._zone, detections)
-        ok, encoded = cv2.imencode(
-            ".jpg",
-            annotated,
-            [int(cv2.IMWRITE_JPEG_QUALITY), int(self._config.jpeg_quality)],
-        )
+        try:
+            ok, encoded = cv2.imencode(
+                ".jpg",
+                annotated,
+                [int(cv2.IMWRITE_JPEG_QUALITY), int(self._config.jpeg_quality)],
+            )
+        except cv2.error:
+            raise RuntimeError("JPEG encoding failed.") from None
         if not ok:
             raise RuntimeError("Failed to encode annotated JPEG snapshot.")
         payload = encoded.tobytes()

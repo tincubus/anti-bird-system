@@ -153,8 +153,9 @@ def _make_stream_error_handler(
 ) -> StreamErrorCallback:
     def _handle(message: str) -> None:
         redacted = redact_urls_in_text(message)
-        stderr_writer(redacted)
         _safe_emit_error(event_sink, EventKind.STREAM_ERROR, redacted)
+        with contextlib.suppress(OSError):
+            stderr_writer(redacted)
 
     return _handle
 
@@ -259,7 +260,7 @@ def replay(
     app_config = _load_app_config(config)
     try:
         app_config, veto_status = _resolve_veto_config(app_config, no_veto=no_veto)
-        clock = _ReplayClock(start_wall=datetime.now())
+        clock = _ReplayClock(start_wall=datetime.now().astimezone())
         detector = _build_detector(app_config)
         media_source = LocalMediaSource(
             path=path,
