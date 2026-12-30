@@ -3,10 +3,15 @@
 from __future__ import annotations
 
 import math
+import signal
+import threading
+import time
 from collections.abc import Iterator
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
+import cv2
 import typer
 import yaml
 from pydantic import ValidationError
@@ -14,17 +19,24 @@ from pydantic import ValidationError
 from anti_bird.adapters.dry_run_actuator import DryRunActuator
 from anti_bird.adapters.local_media_source import LocalMediaSource
 from anti_bird.adapters.onnx_detector import OnnxYoloDetector
+from anti_bird.adapters.rtsp_source import RtspFrameSource, RtspStreamError, StreamErrorCallback
 from anti_bird.adapters.stub_detector import StubDetector
 from anti_bird.adapters.tapo_actuator import (
     ActuatorError,
     SignalInterruptedError,
     TapoDeterrentActuator,
 )
+from anti_bird.annotate import annotate_frame
 from anti_bird.config import AppConfig, format_validation_error, format_yaml_error, load_config
 from anti_bird.domain import DecisionKind, DeterrencePulse, Frame, PulseSegment
 from anti_bird.pipeline import DetectionPipeline
-from anti_bird.ports import DeterrentActuator, FrameSource, ObjectDetector
-from anti_bird.secrets import TapoCredentials, load_tapo_credentials
+from anti_bird.ports import Clock, DeterrentActuator, FrameSource, ObjectDetector
+from anti_bird.secrets import (
+    RtspEndpoint,
+    TapoCredentials,
+    load_rtsp_endpoint,
+    load_tapo_credentials,
+)
 
 app = typer.Typer(
     name="anti-bird",
@@ -51,9 +63,58 @@ def _build_tapo_actuator(config: AppConfig, credentials: TapoCredentials) -> Det
     )
 
 
+def _build_rtsp_source(
+    config: AppConfig,
+    endpoint: RtspEndpoint,
+    clock: Clock,
+    stop_event: threading.Event,
+    on_error: StreamErrorCallback,
+) -> RtspFrameSource:
+    """Build the resilient RTSP FrameSource seam."""
+    return RtspFrameSource(
+        endpoint=endpoint,
+        config=config.camera,
+        clock=clock,
+        stop_event=stop_event,
+        on_error=on_error,
+    )
+
+
+def _build_live_actuator(
+    config: AppConfig,
+    dry_run: bool,
+    env_file: Path | None,
+) -> DeterrentActuator:
+    """Build the dry-run or live Tapo DeterrentActuator seam."""
+    if dry_run:
+        return DryRunActuator()
+    if config.actuator.tapo_host is None:
+        raise ValueError("actuator.tapo_host must be configured when running without --dry-run.")
+    credentials = load_tapo_credentials(env_file=env_file)
+    return _build_tapo_actuator(config, credentials)
+
+
+def _format_veto_status(app_config: AppConfig, *, veto_overridden: bool) -> str:
+    if veto_overridden:
+        return "disabled (--no-veto)"
+    if not app_config.safety_veto.enabled:
+        return "disabled"
+    return "enabled"
+
+
 @app.callback()
 def _root() -> None:
     """Keep subcommand dispatch explicit (e.g., `anti-bird replay ...`)."""
+
+
+class _SystemClock:
+    """Live wall-clock and monotonic time source."""
+
+    def now(self) -> datetime:
+        return datetime.now()
+
+    def monotonic(self) -> float:
+        return time.monotonic()
 
 
 class _ReplayClock:
@@ -103,6 +164,14 @@ def _load_app_config(config_path: Path) -> AppConfig:
     except (OSError, ValueError) as exc:
         typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(code=1) from exc
+
+
+def _print_decision_breakdown(decision_counts: dict[DecisionKind, int]) -> None:
+    typer.echo("Decision breakdown:")
+    for kind in DecisionKind:
+        count = decision_counts.get(kind, 0)
+        if count > 0:
+            typer.echo(f"  {kind.value}: {count}")
 
 
 @app.command()
@@ -160,23 +229,211 @@ def replay(
         typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(code=1) from exc
 
-    if veto_overridden:
-        veto_status = "disabled (--no-veto)"
-    elif not app_config.safety_veto.enabled:
-        veto_status = "disabled"
-    else:
-        veto_status = "enabled"
+    veto_status = _format_veto_status(app_config, veto_overridden=veto_overridden)
 
     typer.echo(f"Replay source: {path}")
     typer.echo("Actuator mode: dry-run (no hardware accessed)")
     typer.echo(f"Safety Veto: {veto_status}")
     typer.echo(f"Frames processed: {summary.frames_processed}")
     typer.echo(f"Pulses fired: {summary.pulses_fired}")
-    typer.echo("Decision breakdown:")
-    for kind in DecisionKind:
-        count = summary.decision_counts.get(kind, 0)
-        if count > 0:
-            typer.echo(f"  {kind.value}: {count}")
+    _print_decision_breakdown(summary.decision_counts)
+
+
+@app.command()
+def snapshot(
+    config: Path = typer.Option(  # noqa: B008
+        ...,
+        "--config",
+        "-c",
+        help="Path to validated YAML configuration file.",
+    ),
+    output: Path = typer.Option(  # noqa: B008
+        ...,
+        "--output",
+        "-o",
+        help="Local output image path for the annotated snapshot.",
+    ),
+    env_file: Path | None = typer.Option(  # noqa: B008
+        None,
+        "--env-file",
+        help="Optional path to a .env file providing RTSP credentials or RTSP_URL.",
+    ),
+    timeout: float = typer.Option(
+        10.0,
+        "--timeout",
+        help="Maximum seconds to wait for a live frame from the RTSP stream.",
+    ),
+) -> None:
+    """Grab one live frame, overlay the Protected Zone polygon, and save it locally."""
+    app_config = _load_app_config(config)
+    if not math.isfinite(timeout) or timeout <= 0.0:
+        typer.echo("Error: --timeout must be a finite positive number.", err=True)
+        raise typer.Exit(code=1)
+
+    try:
+        endpoint = load_rtsp_endpoint(app_config.camera, env_file=env_file)
+    except (OSError, ValueError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    stop_event = threading.Event()
+    source: RtspFrameSource | None = None
+    output_path = output.expanduser()
+    try:
+        source = _build_rtsp_source(
+            app_config,
+            endpoint,
+            _SystemClock(),
+            stop_event,
+            lambda msg: typer.echo(msg, err=True),
+        )
+        frame = source.read_one(timeout_seconds=timeout)
+        annotated = annotate_frame(frame.image, app_config.protected_zone.to_polygon())
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            written = bool(cv2.imwrite(str(output_path), annotated))
+        except cv2.error:
+            written = False
+        if not written:
+            raise ValueError(
+                f"Unable to write snapshot image to {output_path} "
+                "(check output path and file extension)."
+            )
+    except (RtspStreamError, OSError, ValueError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    finally:
+        if source is not None:
+            source.close()
+
+    typer.echo(f"Snapshot saved: {output_path}")
+    typer.echo(f"RTSP stream: {endpoint.redacted_url}")
+
+
+@app.command()
+def run(
+    config: Path = typer.Option(  # noqa: B008
+        ...,
+        "--config",
+        "-c",
+        help="Path to validated YAML configuration file.",
+    ),
+    env_file: Path | None = typer.Option(  # noqa: B008
+        None,
+        "--env-file",
+        help="Optional path to a .env file providing RTSP and Tapo credentials.",
+    ),
+    dry_run: bool = typer.Option(
+        False,
+        "--dry-run",
+        help="Run the full live pipeline without activating the Tapo smart plug.",
+    ),
+    no_veto: bool = typer.Option(
+        False,
+        "--no-veto",
+        help="Disable full-frame Safety Veto for this run (does not modify config).",
+    ),
+) -> None:
+    """Run the live RTSP detection and deterrence pipeline.
+
+    Exits with status 0 after a clean shutdown on SIGINT or SIGTERM so service
+    supervisors (for example, systemd) treat intentional stops as graceful.
+    """
+    app_config = _load_app_config(config)
+    veto_overridden = no_veto and app_config.safety_veto.enabled
+    if veto_overridden:
+        app_config = app_config.with_veto_disabled()
+    veto_status = _format_veto_status(app_config, veto_overridden=veto_overridden)
+
+    try:
+        endpoint = load_rtsp_endpoint(app_config.camera, env_file=env_file)
+        actuator = _build_live_actuator(app_config, dry_run=dry_run, env_file=env_file)
+        detector = _build_detector(app_config)
+    except (OSError, ValueError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    actuator_mode = (
+        "dry-run (no hardware accessed)"
+        if dry_run
+        else f"tapo ({app_config.actuator.tapo_host})"
+    )
+
+    stop_event = threading.Event()
+    received_signal: int | None = None
+    is_main = threading.current_thread() is threading.main_thread()
+    previous_handlers: dict[signal.Signals, Any] = {}
+    source: RtspFrameSource | None = None
+    pipeline_started = False
+    summary = None
+    interrupted_mid_pulse = False
+
+    def _handle_stop(signum: int, _frame: Any) -> None:
+        nonlocal received_signal
+        if received_signal is None:
+            received_signal = signum
+        stop_event.set()
+
+    try:
+        if is_main:
+            for sig in (signal.SIGINT, signal.SIGTERM):
+                prev = signal.getsignal(sig)
+                if prev is not None:
+                    previous_handlers[sig] = prev
+                signal.signal(sig, _handle_stop)
+
+        clock = _SystemClock()
+        source = _build_rtsp_source(
+            app_config,
+            endpoint,
+            clock,
+            stop_event,
+            lambda msg: typer.echo(msg, err=True),
+        )
+        pipeline = DetectionPipeline(
+            config=app_config,
+            frame_source=source,
+            detector=detector,
+            actuator=actuator,
+            clock=clock,
+        )
+        typer.echo(f"Starting live pipeline on {endpoint.redacted_url}")
+        typer.echo(f"Actuator mode: {actuator_mode}")
+        typer.echo(f"Safety Veto: {veto_status}")
+
+        pipeline_started = True
+        summary = pipeline.run()
+    except SignalInterruptedError as exc:
+        stop_event.set()
+        if received_signal is None:
+            received_signal = exc.signum
+        interrupted_mid_pulse = True
+    except (ActuatorError, RtspStreamError, OSError, ValueError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    finally:
+        if not pipeline_started:
+            try:
+                if source is not None:
+                    source.close()
+            finally:
+                actuator.shutdown_off()
+        if is_main:
+            for sig, prev in previous_handlers.items():
+                signal.signal(sig, prev)
+
+    typer.echo(f"RTSP stream: {endpoint.redacted_url}")
+    typer.echo(f"Actuator mode: {actuator_mode}")
+    typer.echo(f"Safety Veto: {veto_status}")
+    if received_signal is not None:
+        typer.echo(f"Shutdown reason: {signal.Signals(received_signal).name}")
+    if interrupted_mid_pulse or summary is None:
+        typer.echo("Shutdown completed cleanly (interrupted during Deterrence Pulse).")
+        return
+
+    typer.echo(f"Frames processed: {summary.frames_processed}")
+    typer.echo(f"Pulses fired: {summary.pulses_fired}")
+    _print_decision_breakdown(summary.decision_counts)
 
 
 @app.command(name="test-deterrent")
