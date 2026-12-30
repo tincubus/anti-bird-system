@@ -2,12 +2,22 @@
 
 from __future__ import annotations
 
+import contextlib
 import random
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 from anti_bird.config import AppConfig
-from anti_bird.domain import DecisionKind
+from anti_bird.domain import DecisionKind, Detection, Frame, PolicyDecision
 from anti_bird.motion import ProtectedZoneMotionGate
+from anti_bird.observability import (
+    EventKind,
+    EventRecord,
+    EventSink,
+    SnapshotStore,
+    serialize_detection,
+    serialize_pulse,
+)
 from anti_bird.policy import TriggerPolicy
 from anti_bird.ports import Clock, DeterrentActuator, FrameSource, ObjectDetector
 
@@ -32,15 +42,77 @@ class DetectionPipeline:
         actuator: DeterrentActuator,
         clock: Clock,
         rng: random.Random | None = None,
+        *,
+        event_sink: EventSink | None = None,
+        snapshot_store: SnapshotStore | None = None,
     ) -> None:
         self._frame_source = frame_source
         self._detector = detector
         self._actuator = actuator
+        self._clock = clock
+        self._event_sink = event_sink
+        self._snapshot_store = snapshot_store
         self._motion_gate = ProtectedZoneMotionGate(
             config=config.motion_gate,
             zone=config.protected_zone.to_polygon(),
         )
         self._policy = TriggerPolicy(config=config, clock=clock, rng=rng)
+
+    def _save_snapshot(
+        self,
+        frame: Frame,
+        event: EventKind,
+        detections: Sequence[Detection],
+    ) -> str | None:
+        if self._snapshot_store is None:
+            return None
+        saved = self._snapshot_store.save_annotated(frame, event, detections)
+        return str(saved) if saved is not None else None
+
+    def _emit_decision(self, frame: Frame, decision: PolicyDecision) -> None:
+        if self._event_sink is None and self._snapshot_store is None:
+            return
+        if decision.kind is DecisionKind.TRIGGERED:
+            event_kind = EventKind.TRIGGER
+            snapshot_path = self._save_snapshot(frame, event_kind, decision.bird_detections)
+        elif decision.kind is DecisionKind.SAFETY_VETO:
+            event_kind = EventKind.SAFETY_VETO
+            snapshot_path = self._save_snapshot(
+                frame,
+                event_kind,
+                decision.bird_detections + decision.veto_detections,
+            )
+        elif decision.kind is DecisionKind.HOURLY_CAP_REACHED:
+            event_kind = EventKind.HOURLY_CAP_SUPPRESSED
+            snapshot_path = None
+        else:
+            return
+
+        if self._event_sink is None:
+            return
+        self._event_sink.emit(
+            EventRecord(
+                timestamp=decision.timestamp.isoformat(),
+                event=event_kind,
+                reason=decision.reason,
+                bird_detections=tuple(serialize_detection(d) for d in decision.bird_detections),
+                veto_detections=tuple(serialize_detection(d) for d in decision.veto_detections),
+                pulse=serialize_pulse(decision.pulse) if decision.pulse is not None else None,
+                snapshot_path=snapshot_path,
+            )
+        )
+
+    def _emit_actuator_error(self, action: str, exc: Exception) -> None:
+        if self._event_sink is None:
+            return
+        with contextlib.suppress(Exception):
+            self._event_sink.emit(
+                EventRecord(
+                    timestamp=self._clock.now().isoformat(),
+                    event=EventKind.ACTUATOR_ERROR,
+                    error=f"Actuator {action} failed ({type(exc).__name__}).",
+                )
+            )
 
     def run(self) -> PipelineSummary:
         """Process all frames from the source while guaranteeing fail-safe actuator shutdown."""
@@ -49,7 +121,11 @@ class DetectionPipeline:
         decision_counts: dict[DecisionKind, int] = {}
 
         try:
-            self._actuator.startup_safe_off()
+            try:
+                self._actuator.startup_safe_off()
+            except Exception as exc:
+                self._emit_actuator_error("startup_safe_off", exc)
+                raise
             for frame in self._frame_source.frames():
                 frames_processed += 1
                 if not self._motion_gate.should_run_detector(frame):
@@ -59,14 +135,23 @@ class DetectionPipeline:
                 detections = self._detector.detect(frame)
                 decision = self._policy.evaluate(detections)
                 decision_counts[decision.kind] = decision_counts.get(decision.kind, 0) + 1
+                self._emit_decision(frame, decision)
                 if decision.kind is DecisionKind.TRIGGERED and decision.pulse is not None:
-                    self._actuator.fire(decision.pulse)
+                    try:
+                        self._actuator.fire(decision.pulse)
+                    except Exception as exc:
+                        self._emit_actuator_error("fire", exc)
+                        raise
                     pulses_fired += 1
         finally:
             try:
                 self._frame_source.close()
             finally:
-                self._actuator.shutdown_off()
+                try:
+                    self._actuator.shutdown_off()
+                except Exception as exc:
+                    self._emit_actuator_error("shutdown_off", exc)
+                    raise
 
         return PipelineSummary(
             frames_processed=frames_processed,

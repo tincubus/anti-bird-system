@@ -148,6 +148,24 @@ def redact_url(url: str) -> str:
     return f"{scheme}://{redacted_userinfo}{hostport}{redacted_suffix}"
 
 
+_EMBEDDED_URL_PATTERN = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s\"'<>]+")
+_TRAILING_URL_PUNCTUATION = ".,;:!?)]}"
+
+
+def redact_urls_in_text(text: str) -> str:
+    """Redact credentials and sensitive query/fragment values in any URL embedded in text."""
+
+    def _replace(match: re.Match[str]) -> str:
+        raw = match.group(0)
+        core = raw.rstrip(_TRAILING_URL_PUNCTUATION)
+        trailing = raw[len(core) :]
+        if "://" not in core:
+            return raw
+        return f"{redact_url(core)}{trailing}"
+
+    return _EMBEDDED_URL_PATTERN.sub(_replace, text)
+
+
 def _format_url_host(host: str) -> str:
     if ":" in host and not (host.startswith("[") and host.endswith("]")):
         return f"[{host}]"

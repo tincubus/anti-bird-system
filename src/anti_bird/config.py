@@ -145,6 +145,24 @@ def _reject_non_int(value: object, message: str) -> object:
     return value
 
 
+def _validate_non_blank_path(value: object, field_name: str) -> Path:
+    if isinstance(value, Path):
+        if not str(value).strip():
+            raise ValueError(f"{field_name} must not be blank.")
+        return value
+    if isinstance(value, str):
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError(f"{field_name} must not be blank.")
+        return Path(stripped)
+    raise ValueError(f"{field_name} must be a non-empty path string.")
+
+
+def _resolve_config_path(raw: Path, base_dir: Path) -> Path:
+    expanded = raw.expanduser()
+    return expanded.resolve() if expanded.is_absolute() else (base_dir / expanded).resolve()
+
+
 class DetectorConfig(_StrictModel):
     """ONNX YOLO detector model, threshold, and class mapping configuration."""
 
@@ -161,16 +179,7 @@ class DetectorConfig(_StrictModel):
     def _validate_model_path(cls, value: object) -> Path | None:
         if value is None:
             return None
-        if isinstance(value, Path):
-            if not str(value).strip():
-                raise ValueError("model_path must not be blank.")
-            return value
-        if isinstance(value, str):
-            stripped = value.strip()
-            if not stripped:
-                raise ValueError("model_path must not be blank.")
-            return Path(stripped)
-        raise ValueError("model_path must be a non-empty path string.")
+        return _validate_non_blank_path(value, "model_path")
 
     @field_validator("input_size", mode="before")
     @classmethod
@@ -383,6 +392,55 @@ class ActuatorConfig(_StrictModel):
         return self
 
 
+class SnapshotConfig(_StrictModel):
+    """Opt-in local annotated JPEG snapshot retention settings (disabled by default)."""
+
+    enabled: bool = False
+    directory: Path = Field(default_factory=lambda: Path("snapshots"))
+    max_age_days: float = Field(default=7.0, gt=0.0, allow_inf_nan=False)
+    max_total_mb: float = Field(default=200.0, gt=0.0, allow_inf_nan=False)
+    jpeg_quality: int = Field(default=85, ge=1, le=100)
+
+    @field_validator("directory", mode="before")
+    @classmethod
+    def _validate_directory(cls, value: object) -> Path:
+        return _validate_non_blank_path(value, "directory")
+
+    @field_validator("max_age_days", "max_total_mb", mode="before")
+    @classmethod
+    def _reject_bool_limits(cls, value: object) -> object:
+        return _reject_bool_numeric(value)
+
+    @field_validator("jpeg_quality", mode="before")
+    @classmethod
+    def _reject_non_int_quality(cls, value: object) -> object:
+        return _reject_non_int(value, "jpeg_quality must be an integer between 1 and 100.")
+
+
+class ObservabilityConfig(_StrictModel):
+    """Local-only JSONL event log rotation and opt-in snapshot settings."""
+
+    log_path: Path = Field(default_factory=lambda: Path("logs/events.jsonl"))
+    log_max_bytes: int = Field(default=5 * 1024 * 1024, ge=1)
+    log_backup_count: int = Field(default=3, ge=1)
+    snapshots: SnapshotConfig = Field(default_factory=SnapshotConfig)
+
+    @field_validator("log_path", mode="before")
+    @classmethod
+    def _validate_log_path(cls, value: object) -> Path:
+        return _validate_non_blank_path(value, "log_path")
+
+    @field_validator("log_max_bytes", mode="before")
+    @classmethod
+    def _reject_non_int_max_bytes(cls, value: object) -> object:
+        return _reject_non_int(value, "log_max_bytes must be a positive integer.")
+
+    @field_validator("log_backup_count", mode="before")
+    @classmethod
+    def _reject_non_int_backup_count(cls, value: object) -> object:
+        return _reject_non_int(value, "log_backup_count must be a positive integer.")
+
+
 class AppConfig(_StrictModel):
     """Top-level validated application configuration."""
 
@@ -397,6 +455,7 @@ class AppConfig(_StrictModel):
     safety_veto: SafetyVetoConfig = Field(default_factory=SafetyVetoConfig)
     motion_gate: MotionGateConfig = Field(default_factory=MotionGateConfig)
     actuator: ActuatorConfig = Field(default_factory=ActuatorConfig)
+    observability: ObservabilityConfig = Field(default_factory=ObservabilityConfig)
 
     @model_validator(mode="after")
     def _sync_and_validate_detector_labels(self) -> AppConfig:
@@ -462,15 +521,20 @@ def load_config(path: Path) -> AppConfig:
     if not isinstance(parsed, dict):
         raise ValueError(f"Configuration file {path} must contain a YAML mapping at the root.")
     config = AppConfig.model_validate(parsed)
-    model_path = config.detector.model_path
-    if model_path is not None:
-        expanded = model_path.expanduser()
-        resolved = (
-            expanded.resolve()
-            if expanded.is_absolute()
-            else (path.parent.resolve() / expanded).resolve()
+    base_dir = path.parent.resolve()
+    updates: dict[str, object] = {}
+    if config.detector.model_path is not None:
+        updates["detector"] = config.detector.model_copy(
+            update={"model_path": _resolve_config_path(config.detector.model_path, base_dir)}
         )
-        config = config.model_copy(
-            update={"detector": config.detector.model_copy(update={"model_path": resolved})}
-        )
-    return config
+    resolved_log = _resolve_config_path(config.observability.log_path, base_dir)
+    resolved_snap_dir = _resolve_config_path(config.observability.snapshots.directory, base_dir)
+    updates["observability"] = config.observability.model_copy(
+        update={
+            "log_path": resolved_log,
+            "snapshots": config.observability.snapshots.model_copy(
+                update={"directory": resolved_snap_dir}
+            ),
+        }
+    )
+    return config.model_copy(update=updates)
