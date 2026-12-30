@@ -58,6 +58,7 @@ camera:
 # Default class IDs match pretrained COCO YOLOv11n. For a custom fine-tuned model
 # (e.g., exported from a DGX Spark), update model_path and class ID mappings below
 # while retaining veto classes if Safety Veto protection is required.
+# For systemd installs, change model_path to /opt/anti-bird/models/yolo11n.onnx.
 detector:
   model_path: /models/yolo11n.onnx
   input_size: 640
@@ -69,17 +70,21 @@ detector:
     0: person
     15: cat
     16: dog
-  bird_labels:
-    - bird
+  # Optional: auto-syncs from bird_class_ids when omitted. Uncomment only to
+  # trigger on a subset of bird_class_ids labels.
+  # bird_labels:
+  #   - bird
 
 # Full-frame Safety Veto suppresses Deterrence Pulses when any veto class appears
 # anywhere in the frame, even outside the Protected Zone.
 safety_veto:
   enabled: true
-  veto_labels:
-    - person
-    - cat
-    - dog
+  # Optional: auto-syncs from detector.veto_class_ids when omitted. Uncomment
+  # only to veto on a subset of detector.veto_class_ids labels.
+  # veto_labels:
+  #   - person
+  #   - cat
+  #   - dog
 
 # Protected Zone pixel-difference motion gate with periodic heartbeat scan.
 # Heartbeat ensures motionless perched or nesting birds are still inspected.
@@ -98,7 +103,9 @@ actuator:
   hard_max_on_seconds: 15.0
 
 # Local-only rotating JSONL event log and opt-in annotated JPEG snapshots.
-# For systemd installs, update paths to /var/lib/anti-bird/logs and /var/lib/anti-bird/snapshots.
+# For systemd installs, update detector.model_path to /opt/anti-bird/models/yolo11n.onnx,
+# log_path to /var/lib/anti-bird/logs/events.jsonl, and snapshots.directory to
+# /var/lib/anti-bird/snapshots.
 observability:
   log_path: /data/logs/events.jsonl
   log_max_bytes: 5242880

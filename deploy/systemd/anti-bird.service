@@ -1,25 +1,41 @@
 # systemd unit template for unattended CPU-only Linux deployment.
 #
 # Install steps (adjust paths if installing elsewhere):
+#   # 1. Create dedicated system user and clone repository into /opt/anti-bird first.
 #   sudo useradd --system --home-dir /var/lib/anti-bird --create-home --shell /usr/sbin/nologin anti-bird
+#   sudo git clone <repo-url> /opt/anti-bird
 #   sudo mkdir -p /etc/anti-bird /opt/anti-bird/models /var/lib/anti-bird/logs /var/lib/anti-bird/snapshots
-#   sudo cp config.example.yaml /etc/anti-bird/config.yaml
-#   sudo cp .env.example /etc/anti-bird/.env
+#
+#   # 2. Install runtime-only venv using the system Python interpreter so
+#   #    ProtectHome=true never blocks access to a /root/.local uv-managed Python.
+#   sudo sh -c 'cd /opt/anti-bird && uv sync --locked --no-dev --python /usr/bin/python3.12'
+#   sudo chmod -R a+rX /opt/anti-bird/.venv /opt/anti-bird/models
+#
+#   # 3. Copy config & env templates and restrict secret permissions.
+#   sudo cp /opt/anti-bird/config.example.yaml /etc/anti-bird/config.yaml
+#   sudo cp /opt/anti-bird/.env.example /etc/anti-bird/.env
 #   sudo chown root:anti-bird /etc/anti-bird/config.yaml
 #   sudo chmod 640 /etc/anti-bird/config.yaml
 #   sudo chown root:root /etc/anti-bird/.env
 #   sudo chmod 600 /etc/anti-bird/.env
 #   sudo chown -R anti-bird:anti-bird /var/lib/anti-bird
-#   sudo cp deploy/systemd/anti-bird.service /etc/systemd/system/anti-bird.service
+#
+#   # 4. Place your ONNX model at /opt/anti-bird/models/yolo11n.onnx, then edit
+#   #    /etc/anti-bird/.env and /etc/anti-bird/config.yaml BEFORE starting:
+#   #      detector.model_path: /opt/anti-bird/models/yolo11n.onnx
+#   #      observability.log_path: /var/lib/anti-bird/logs/events.jsonl
+#   #      observability.snapshots.directory: /var/lib/anti-bird/snapshots
+#
+#   # 5. Install and start the unit.
+#   sudo cp /opt/anti-bird/deploy/systemd/anti-bird.service /etc/systemd/system/anti-bird.service
 #   sudo systemctl daemon-reload
 #   sudo systemctl enable --now anti-bird.service
 #
 # Note: systemd reads EnvironmentFile= as root before dropping privileges to
 # User=anti-bird, keeping /etc/anti-bird/.env unreadable to unprivileged users.
-# Update detector.model_path, observability.log_path, and observability.snapshots.directory
-# in /etc/anti-bird/config.yaml to match /opt/anti-bird/models and /var/lib/anti-bird.
 # Stopping the service sends SIGTERM, triggering the Tapo smart plug OFF fail-safe
-# before exit (within TimeoutStopSec=15).
+# before exit. TimeoutStopSec=40 covers worst-case shutdown (~32s: 10s mid-pulse
+# OFF + 2s RTSP close + 10s shutdown OFF + 10s disconnect).
 
 [Unit]
 Description=Local privacy-first anti-bird CV detection and deterrence service
@@ -36,7 +52,7 @@ ExecStart=/opt/anti-bird/.venv/bin/anti-bird run --config /etc/anti-bird/config.
 Restart=on-failure
 RestartSec=5
 KillSignal=SIGTERM
-TimeoutStopSec=15
+TimeoutStopSec=40
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict

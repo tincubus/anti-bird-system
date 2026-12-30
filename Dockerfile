@@ -1,7 +1,8 @@
 # Multi-stage CPU-only Linux image compatible with linux/amd64 and linux/arm64.
-FROM python:3.12-slim AS builder
+# Base digests are multi-arch index manifests (linux/amd64 + linux/arm64).
+FROM python:3.12-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76 AS builder
 
-COPY --from=ghcr.io/astral-sh/uv:0.13.9 /uv /bin/uv
+COPY --from=ghcr.io/astral-sh/uv:0.13.9@sha256:d3b601f0c7b118bc1753febf7c41cc80981df678445e0254284eecf84db79a7d /uv /bin/uv
 
 ENV UV_COMPILE_BYTECODE=1 \
     UV_LINK_MODE=copy \
@@ -18,7 +19,7 @@ COPY src ./src
 RUN uv sync --locked --no-dev --no-editable
 
 
-FROM python:3.12-slim AS runtime
+FROM python:3.12-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76 AS runtime
 
 RUN groupadd --gid 1000 anti-bird \
     && useradd --uid 1000 --gid 1000 --create-home --shell /usr/sbin/nologin anti-bird \
@@ -26,7 +27,8 @@ RUN groupadd --gid 1000 anti-bird \
     && chown -R anti-bird:anti-bird /config /models /data
 
 WORKDIR /app
-COPY --from=builder --chown=anti-bird:anti-bird /app/.venv /app/.venv
+# Keep /app/.venv owned by root:root so the non-root runtime user cannot mutate code or deps.
+COPY --from=builder /app/.venv /app/.venv
 
 ENV PATH="/app/.venv/bin:$PATH" \
     PYTHONUNBUFFERED=1 \

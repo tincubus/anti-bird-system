@@ -19,7 +19,11 @@ from numpy.typing import NDArray
 from typer.testing import CliRunner
 
 from anti_bird.adapters.rtsp_source import RtspFrameSource, StreamErrorCallback
-from anti_bird.adapters.tapo_actuator import TapoDeterrentActuator, TapoDeviceProtocol
+from anti_bird.adapters.tapo_actuator import (
+    DEFAULT_SHUTDOWN_TIMEOUT_SECONDS,
+    TapoDeterrentActuator,
+    TapoDeviceProtocol,
+)
 from anti_bird.cli import app
 from anti_bird.config import AppConfig, load_config
 from anti_bird.ports import Clock, DeterrentActuator
@@ -80,8 +84,6 @@ def _write_e2e_config(
     log_path: Path,
     snapshots_enabled: bool,
     snapshot_dir: Path,
-    camera_host: str = "192.168.1.50",
-    tapo_host: str = "192.168.1.60",
 ) -> Path:
     config_text = f"""
 protected_zone:
@@ -106,7 +108,7 @@ pulse:
   min_segments: 1
   max_segments: 1
 camera:
-  host: "{camera_host}"
+  host: "192.168.1.50"
   port: 554
   stream_path: "stream2"
   sample_fps: 25.0
@@ -134,7 +136,7 @@ motion_gate:
   heartbeat_seconds: 5.0
   blur_kernel_size: 3
 actuator:
-  tapo_host: "{tapo_host}"
+  tapo_host: "192.168.1.60"
   min_segment_seconds: 3.0
   hard_max_on_seconds: 15.0
 observability:
@@ -158,6 +160,10 @@ def _read_jsonl(log_path: Path) -> list[dict[str, Any]]:
         return []
     lines = [line for line in log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
     return [json.loads(line) for line in lines]
+
+
+def _forbid_tapo_creation(_cfg: AppConfig, _creds: TapoCredentials) -> DeterrentActuator:
+    raise AssertionError("Tapo actuator must not be created during --dry-run.")
 
 
 class _AlternatingMotionCapture:
@@ -280,9 +286,12 @@ def _run_with_watcher(
     def _watch() -> None:
         deadline = time.monotonic() + timeout_seconds
         while not done.is_set() and time.monotonic() < deadline:
-            if predicate():
-                triggered.set()
-                break
+            try:
+                if predicate():
+                    triggered.set()
+                    break
+            except json.JSONDecodeError:
+                pass
             time.sleep(0.01)
         for ev in stop_events:
             ev.set()
@@ -390,10 +399,7 @@ def test_e2e_run_dry_run_writes_trigger_log_and_annotated_snapshot_without_tapo(
         snapshot_dir=snap_dir,
     )
     stop_events, captures = _install_fake_rtsp(monkeypatch)
-    monkeypatch.setattr(
-        "anti_bird.cli._build_tapo_actuator",
-        lambda _cfg, _creds: (_ for _ in ()).throw(AssertionError("Tapo must not be created")),
-    )
+    monkeypatch.setattr("anti_bird.cli._build_tapo_actuator", _forbid_tapo_creation)
 
     result = _run_with_watcher(
         ["run", "--config", str(cfg), "--dry-run"],
@@ -452,10 +458,13 @@ def test_e2e_run_live_safety_veto_suppresses_tapo_and_no_veto_fires_pulse(
     assert veto_res.exit_code == 0, veto_res.output
     assert "cam-secret-live" not in veto_res.output
     assert "tapo-secret-live" not in veto_res.output
+    veto_log_text = veto_log.read_text(encoding="utf-8")
+    assert "cam-secret-live" not in veto_log_text
+    assert "tapo-secret-live" not in veto_log_text
     assert veto_device.turned_on_count == 0
     assert veto_device.turned_off_count >= 2  # startup_safe_off + shutdown_off
     assert veto_device.events[0] == "turn_off"
-    assert veto_device.events[-1] == "disconnect"
+    assert veto_device.events[-2:] == ["turn_off", "disconnect"]
     assert veto_caps and veto_caps[0].released is True
     veto_recs = [rec for rec in _read_jsonl(veto_log) if rec["event"] == "safety_veto"]
     assert veto_recs
@@ -482,11 +491,16 @@ def test_e2e_run_live_safety_veto_suppresses_tapo_and_no_veto_fires_pulse(
     )
     assert live_res.exit_code == 0, live_res.output
     assert "Safety Veto: disabled (--no-veto)" in live_res.output
+    assert "Pulses fired: 1" in live_res.output
     assert "cam-secret-live" not in live_res.output
     assert "tapo-secret-live" not in live_res.output
+    live_log_text = live_log.read_text(encoding="utf-8")
+    assert "cam-secret-live" not in live_log_text
+    assert "tapo-secret-live" not in live_log_text
     assert seen_creds and seen_creds[0].username == "tapo@example.com"
-    assert live_device.turned_on_count >= 1
-    assert live_device.events[-1] == "disconnect"
+    assert live_device.turned_on_count == 1
+    assert live_device.events[0] == "turn_off"
+    assert live_device.events[-2:] == ["turn_off", "disconnect"]
     assert live_caps and live_caps[0].released is True
     trigger_recs = [rec for rec in _read_jsonl(live_log) if rec["event"] == "trigger"]
     assert trigger_recs
@@ -562,12 +576,15 @@ def test_config_example_yaml_loads_cleanly_and_has_no_secrets() -> None:
     )
     assert config.safety_veto.enabled is True
     assert config.safety_veto.veto_labels == ("person", "cat", "dog")
+    assert config.detector.bird_labels == ("bird",)
     assert config.observability.snapshots.enabled is False
     assert config.pulse.min_on_seconds >= 3.0
     assert config.pulse.min_off_seconds >= 3.0
     assert config.detector.bird_class_ids == {14: "bird"}
     assert config.detector.veto_class_ids == {0: "person", 15: "cat", 16: "dog"}
     assert str(config.detector.model_path) == "/models/yolo11n.onnx"
+    assert str(config.observability.log_path) == "/data/logs/events.jsonl"
+    assert str(config.observability.snapshots.directory) == "/data/snapshots"
 
     raw = yaml.safe_load(example_path.read_text(encoding="utf-8"))
     found_keys = _collect_keys(raw)
@@ -589,19 +606,59 @@ def test_env_example_and_deployment_templates() -> None:
         "KillSignal=SIGTERM",
         "EnvironmentFile=",
         "User=anti-bird",
-        "TimeoutStopSec=",
         "ExecStart=",
         "ProtectSystem=strict",
         "NoNewPrivileges=true",
+        "ReadWritePaths=/var/lib/anti-bird",
+        "WorkingDirectory=/var/lib/anti-bird",
     ):
         assert directive in unit_text
 
+    timeout_match = re.search(r"^TimeoutStopSec=(\d+)\s*$", unit_text, flags=re.MULTILINE)
+    assert timeout_match is not None
+    timeout_stop_sec = int(timeout_match.group(1))
+    # Must cover worst-case shutdown: mid-pulse OFF + RTSP close + shutdown OFF + disconnect.
+    min_required_stop_sec = max(35, int(3 * DEFAULT_SHUTDOWN_TIMEOUT_SECONDS + 2.0))
+    assert timeout_stop_sec >= min_required_stop_sec
+
     dockerfile_text = (_REPO_ROOT / "Dockerfile").read_text(encoding="utf-8")
-    assert "python:3.12-slim" in dockerfile_text
+    assert re.search(
+        r"^FROM\s+python:3\.12-slim@sha256:[0-9a-f]{64}\s+AS\s+builder",
+        dockerfile_text,
+        flags=re.MULTILINE,
+    )
+    assert re.search(
+        r"^FROM\s+python:3\.12-slim@sha256:[0-9a-f]{64}\s+AS\s+runtime",
+        dockerfile_text,
+        flags=re.MULTILINE,
+    )
     assert re.search(r"^USER\s+(?!root\b|0\b)\S+", dockerfile_text, flags=re.MULTILINE)
     assert "--no-dev" in dockerfile_text
+    assert "--chown=anti-bird:anti-bird /app/.venv" not in dockerfile_text
     for forbidden in ("torch", "ultralytics", "onnxruntime-gpu", "-march=", "-mavx", "-msse"):
         assert forbidden not in dockerfile_text
+
+    example_cfg = load_config(_REPO_ROOT / "config.example.yaml")
+    assert example_cfg.detector.model_path is not None
+    expected_volumes = {
+        "/config",
+        str(example_cfg.detector.model_path.parent),
+        str(example_cfg.observability.log_path.parent),
+        str(example_cfg.observability.snapshots.directory),
+    }
+    volume_match = re.search(r"^VOLUME\s+(\[.*\])\s*$", dockerfile_text, flags=re.MULTILINE)
+    assert volume_match is not None
+    assert set(json.loads(volume_match.group(1))) == expected_volumes
+
+    dockerignore_lines = {
+        line.strip()
+        for line in (_REPO_ROOT / ".dockerignore").read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    }
+    for required_ignore in ("**/.env", "**/.env.*", "**/__pycache__", "models/", "data/", "*.onnx"):
+        assert required_ignore in dockerignore_lines
+    for must_include in ("pyproject.toml", "uv.lock", "src", "src/", "README.md"):
+        assert must_include not in dockerignore_lines
 
 
 def test_dependency_hygiene_no_heavy_ml_or_gui_deps() -> None:
