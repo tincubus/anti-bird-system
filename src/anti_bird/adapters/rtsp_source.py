@@ -25,6 +25,7 @@ _DEFAULT_POLL_INTERVAL_SECONDS = 0.05
 _CLOSE_JOIN_TIMEOUT_SECONDS = 2.0
 _MAX_BACKOFF_EXPONENT = 60
 _MAX_RETIRED_THREADS = 2
+_MAX_CV2_TIMEOUT_MS = 2_147_483_647
 
 
 class RtspStreamError(RuntimeError):
@@ -77,11 +78,19 @@ def _set_capture_prop_best_effort(capture: cv2.VideoCapture, prop_name: str, val
 
 
 def _open_cv2_capture(url: str, *, timeout_ms: int | None = None) -> VideoCaptureProtocol:
-    capture = cv2.VideoCapture(url)
-    _set_capture_prop_best_effort(capture, "CAP_PROP_BUFFERSIZE", 1)
+    params: list[int] = []
     if timeout_ms is not None:
-        _set_capture_prop_best_effort(capture, "CAP_PROP_OPEN_TIMEOUT_MSEC", timeout_ms)
-        _set_capture_prop_best_effort(capture, "CAP_PROP_READ_TIMEOUT_MSEC", timeout_ms)
+        clamped_timeout = min(max(1, int(timeout_ms)), _MAX_CV2_TIMEOUT_MS)
+        for prop_name in ("CAP_PROP_OPEN_TIMEOUT_MSEC", "CAP_PROP_READ_TIMEOUT_MSEC"):
+            prop = getattr(cv2, prop_name, None)
+            if prop is not None:
+                params.extend([int(prop), clamped_timeout])
+    capture = (
+        cv2.VideoCapture(url, getattr(cv2, "CAP_ANY", 0), params)
+        if params
+        else cv2.VideoCapture(url)
+    )
+    _set_capture_prop_best_effort(capture, "CAP_PROP_BUFFERSIZE", 1)
     return _Cv2CaptureAdapter(capture)
 
 
@@ -310,17 +319,27 @@ class RtspFrameSource:
                 return
             if reconnect_delay is not None:
                 with self._cond:
+                    if self._should_stop(gen_stop):
+                        return
                     self._backoff_generations.add(generation)
+                stopped = False
                 try:
                     stopped = self._wait_interruptible(reconnect_delay, gen_stop)
                 finally:
                     with self._cond:
                         self._backoff_generations.discard(generation)
+                        if (
+                            not stopped
+                            and generation == self._generation
+                            and not self._should_stop(gen_stop)
+                        ):
+                            self._last_fresh_monotonic = self._clock.monotonic()
                 if stopped:
                     return
-            with self._cond:
-                if generation == self._generation and not self._should_stop(gen_stop):
-                    self._last_fresh_monotonic = self._clock.monotonic()
+            else:
+                with self._cond:
+                    if generation == self._generation and not self._should_stop(gen_stop):
+                        self._last_fresh_monotonic = self._clock.monotonic()
 
     def _drain_capture(
         self,
@@ -406,7 +425,7 @@ class RtspFrameSource:
             return True
         if self._wait_interruptible(wait_delay, None):
             return True
-        if max_wait_seconds is not None and delay > max_wait_seconds:
+        if max_wait_seconds is not None and delay >= max_wait_seconds:
             return True
         with self._cond:
             self._prune_retired_locked()

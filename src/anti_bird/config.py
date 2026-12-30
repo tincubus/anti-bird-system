@@ -272,14 +272,14 @@ def _validate_host(value: object, field_name: str) -> str | None:
         raise ValueError(f"{field_name} must not be blank.")
     if (
         "://" in stripped
-        or any(ch in stripped for ch in "@/?#")
+        or any(ch in stripped for ch in "@/?#%;\\\x00")
         or any(ch.isspace() for ch in stripped)
     ):
         raise ValueError(
             f"{field_name} must be a bare IP address or hostname without credentials, "
             "URL scheme, or path."
         )
-    if stripped.startswith("[") or stripped.endswith("]") or "[" in stripped or "]" in stripped:
+    if "[" in stripped or "]" in stripped:
         if not (stripped.startswith("[") and stripped.endswith("]")):
             raise ValueError(f"{field_name} contains invalid bracket notation.")
         inner = stripped[1:-1]

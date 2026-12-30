@@ -217,6 +217,11 @@ def test_load_tapo_credentials_raises_for_explicit_missing_env_file(tmp_path: Pa
             ("sem1", "sem2", "sem3", "fragsecret"),
         ),
         (
+            "rtsp://192.168.1.25:554/stream2;password=topsecret;mode=live?%20password=qsecret&ch=2",
+            "rtsp://192.168.1.25:554/stream2;password=***;mode=live?%20password=***&ch=2",
+            ("topsecret", "qsecret"),
+        ),
+        (
             "rtsp://[bad-ipv6-secret",
             "rtsp://<redacted>",
             ("bad-ipv6-secret",),

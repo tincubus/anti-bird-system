@@ -638,6 +638,8 @@ def test_cli_run_restores_handlers_and_closes_source_when_shutdown_fails_before_
         "camera:\n  host: 192.168.1.25\nactuator:\n  tapo_host: 192.168.1.55\n",
     )
 
+    shutdowns: list[bool] = []
+
     class _ExplodingShutdownActuator:
         def startup_safe_off(self) -> None:
             return None
@@ -646,16 +648,30 @@ def test_cli_run_restores_handlers_and_closes_source_when_shutdown_fails_before_
             return None
 
         def shutdown_off(self) -> None:
+            shutdowns.append(True)
             raise ActuatorConnectionError("shutdown failed safely")
 
-    def _boom_source(*_args: Any, **_kwargs: Any) -> Any:
-        raise OSError("failed to build source")
+    class _TrackableSource:
+        def __init__(self) -> None:
+            self.closed = False
+
+        def frames(self) -> Any:
+            return iter(())
+
+        def close(self) -> None:
+            self.closed = True
+
+    fake_source = _TrackableSource()
+
+    def _boom_pipeline(*_args: Any, **_kwargs: Any) -> Any:
+        raise OSError("failed to build pipeline")
 
     monkeypatch.setattr(
         "anti_bird.cli._build_tapo_actuator",
         lambda _cfg, _creds: _ExplodingShutdownActuator(),
     )
-    monkeypatch.setattr("anti_bird.cli._build_rtsp_source", _boom_source)
+    monkeypatch.setattr("anti_bird.cli._build_rtsp_source", lambda *_a, **_k: fake_source)
+    monkeypatch.setattr("anti_bird.cli.DetectionPipeline", _boom_pipeline)
 
     def _custom_prev(_s: int, _f: FrameType | None) -> None:
         return None
@@ -669,7 +685,9 @@ def test_cli_run_restores_handlers_and_closes_source_when_shutdown_fails_before_
         signal.signal(signal.SIGTERM, saved)
 
     assert result.exit_code == 1
-    assert "failed to build source" in result.output.lower()
+    assert "failed to build pipeline" in result.output.lower()
+    assert fake_source.closed is True
+    assert shutdowns == [True]
 
 
 def test_cli_run_handles_stream_errors_and_disabled_veto_with_flag(

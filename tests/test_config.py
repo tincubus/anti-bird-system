@@ -1015,7 +1015,20 @@ def test_load_config_rejects_credentials_in_camera_yaml_without_leaking(
     assert secret_value not in formatted
 
 
-@pytest.mark.parametrize("bad_host", ["192.168.1.25:554", "user:secret", "[::1]:554", "[bad:host]"])
+@pytest.mark.parametrize(
+    "bad_host",
+    [
+        "192.168.1.25:554",
+        "user:secret",
+        "[::1]:554",
+        "[bad:host]",
+        "fe80::1%eth0:secret",
+        "fe80::1%eth0;pw=secret",
+        "fe80::1%eth0",
+        "192.168.1.25;pw=secret",
+        "192.168.1.25\\secret",
+    ],
+)
 def test_load_config_rejects_non_ipv6_colon_hosts_without_leaking(
     tmp_path: Path, bad_host: str
 ) -> None:

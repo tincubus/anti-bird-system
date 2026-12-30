@@ -627,6 +627,67 @@ def test_rtsp_source_read_one_respects_deadline_without_overrunning_watchdog() -
     assert waits == []
 
 
+def test_rtsp_source_read_one_skips_respawn_when_backoff_meets_remaining_deadline() -> None:
+    clock = VirtualClock(start_wall=datetime(2026, 12, 30, 9, 0, 0), start_monotonic=0.0)
+    hung_started = threading.Event()
+    unblock = threading.Event()
+    factory_calls = 0
+    waits: list[float] = []
+
+    class _HungCapture:
+        def isOpened(self) -> bool:  # noqa: N802
+            return True
+
+        def read(self) -> tuple[bool, NDArray[np.uint8] | None]:
+            hung_started.set()
+            unblock.wait(timeout=2.0)
+            return False, None
+
+        def release(self) -> None:
+            return None
+
+    def _factory(_url: str) -> _HungCapture:
+        nonlocal factory_calls
+        factory_calls += 1
+        return _HungCapture()
+
+    def _wait_advancing_clock(delay: float) -> bool:
+        waits.append(delay)
+        clock.advance_monotonic_only(delay)
+        return False
+
+    source = RtspFrameSource(
+        endpoint=_endpoint(),
+        config=CameraConfig(
+            host="192.168.1.25",
+            reconnect_initial_seconds=0.4,
+            reconnect_max_seconds=2.0,
+            stale_frame_timeout_seconds=1.0,
+        ),
+        clock=clock,
+        capture_factory=_factory,
+        wait_fn=_wait_advancing_clock,
+    )
+
+    def _trip_before_deadline() -> None:
+        assert hung_started.wait(timeout=2.0)
+        # Advance to 1.1s (< 1.5s deadline, >= 1.0s stale timeout -> remaining == 0.4 == delay).
+        clock.advance_monotonic_only(1.1)
+
+    advancer = threading.Thread(target=_trip_before_deadline, daemon=True)
+    advancer.start()
+    try:
+        with pytest.raises(RtspStreamError):
+            source.read_one(timeout_seconds=1.5)
+    finally:
+        unblock.set()
+        source.close()
+        advancer.join(timeout=2.0)
+
+    assert waits == [pytest.approx(0.4)]
+    assert factory_calls == 1
+
+
 def test_rtsp_source_caps_retired_threads_on_repeated_watchdog_trips() -> None:
     unblock = threading.Event()
     started_count = 0
@@ -911,6 +972,7 @@ def test_open_cv2_capture_sets_buffer_and_timeout_properties(
     from anti_bird.adapters.rtsp_source import _open_cv2_capture
 
     props: list[tuple[int, float]] = []
+    calls: list[tuple[object, ...]] = []
 
     class _FakeCv2Cap:
         def set(self, prop: int, value: float) -> bool:
@@ -926,12 +988,44 @@ def test_open_cv2_capture_sets_buffer_and_timeout_properties(
         def release(self) -> None:
             return None
 
-    monkeypatch.setattr(cv2, "VideoCapture", lambda _url: _FakeCv2Cap())
+    def _fake_video_capture(*args: object) -> _FakeCv2Cap:
+        calls.append(args)
+        return _FakeCv2Cap()
+
+    monkeypatch.setattr(cv2, "VideoCapture", _fake_video_capture)
     cap = _open_cv2_capture("rtsp://example/stream2", timeout_ms=4500)
     assert cap.isOpened() is True
-    prop_dict = dict(props)
-    assert prop_dict[cv2.CAP_PROP_BUFFERSIZE] == 1
-    if hasattr(cv2, "CAP_PROP_OPEN_TIMEOUT_MSEC"):
-        assert prop_dict[cv2.CAP_PROP_OPEN_TIMEOUT_MSEC] == 4500
-    if hasattr(cv2, "CAP_PROP_READ_TIMEOUT_MSEC"):
-        assert prop_dict[cv2.CAP_PROP_READ_TIMEOUT_MSEC] == 4500
+    assert dict(props)[cv2.CAP_PROP_BUFFERSIZE] == 1
+
+    expected_params: list[int] = []
+    open_prop = getattr(cv2, "CAP_PROP_OPEN_TIMEOUT_MSEC", None)
+    read_prop = getattr(cv2, "CAP_PROP_READ_TIMEOUT_MSEC", None)
+    if open_prop is not None:
+        expected_params.extend([open_prop, 4500])
+    if read_prop is not None:
+        expected_params.extend([read_prop, 4500])
+    if expected_params:
+        assert calls == [("rtsp://example/stream2", getattr(cv2, "CAP_ANY", 0), expected_params)]
+    else:
+        assert calls == [("rtsp://example/stream2",)]
+
+    # Open/read timeout params are NOT passed via post-open capture.set().
+    if open_prop is not None:
+        assert open_prop not in dict(props)
+    if read_prop is not None:
+        assert read_prop not in dict(props)
+
+    # Without timeout_ms, falls back cleanly to 1-arg VideoCapture(url).
+    calls.clear()
+    _open_cv2_capture("rtsp://example/stream2")
+    assert calls == [("rtsp://example/stream2",)]
+
+    # Extremely large timeout_ms is clamped to signed 32-bit int max.
+    calls.clear()
+    _open_cv2_capture("rtsp://example/stream2", timeout_ms=9_999_999_999)
+    if expected_params:
+        params = calls[0][2]
+        assert isinstance(params, list)
+        assert params[1] == 2_147_483_647
+        if len(params) >= 4:
+            assert params[3] == 2_147_483_647

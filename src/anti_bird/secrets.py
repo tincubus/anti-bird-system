@@ -109,7 +109,7 @@ def _redact_query_string(query: str) -> str:
             continue
         if "=" in token:
             key, _ = token.split("=", 1)
-            if unquote_plus(key).lower() in _SENSITIVE_QUERY_KEYS:
+            if unquote_plus(key).strip().lower() in _SENSITIVE_QUERY_KEYS:
                 redacted_parts.append(f"{key}=***")
                 continue
         redacted_parts.append(token)
@@ -117,7 +117,7 @@ def _redact_query_string(query: str) -> str:
 
 
 def redact_url(url: str) -> str:
-    """Strip userinfo, sensitive query parameter values, and fragments without leaking secrets."""
+    """Strip userinfo, sensitive query/matrix parameter values, and fragments safely."""
     cleaned = url.strip()
     parts = _split_url_parts(cleaned)
     if parts is None:
@@ -137,9 +137,14 @@ def redact_url(url: str) -> str:
 
     path_and_query, hash_sep, fragment = suffix.partition("#")
     path, query_sep, query = path_and_query.partition("?")
+    path_base, path_sep, path_params = path.partition(";")
+    redacted_path_params = _redact_query_string(path_params) if path_sep else ""
     redacted_query = _redact_query_string(query) if query_sep else ""
     redacted_fragment = f"{hash_sep}***" if fragment else ""
-    redacted_suffix = f"{path}{query_sep}{redacted_query}{redacted_fragment}"
+    redacted_suffix = (
+        f"{path_base}{path_sep}{redacted_path_params}"
+        f"{query_sep}{redacted_query}{redacted_fragment}"
+    )
     return f"{scheme}://{redacted_userinfo}{hostport}{redacted_suffix}"
 
 
