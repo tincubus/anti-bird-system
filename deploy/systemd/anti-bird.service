@@ -1,0 +1,47 @@
+# systemd unit template for unattended CPU-only Linux deployment.
+#
+# Install steps (adjust paths if installing elsewhere):
+#   sudo useradd --system --home-dir /var/lib/anti-bird --create-home --shell /usr/sbin/nologin anti-bird
+#   sudo mkdir -p /etc/anti-bird /opt/anti-bird/models /var/lib/anti-bird/logs /var/lib/anti-bird/snapshots
+#   sudo cp config.example.yaml /etc/anti-bird/config.yaml
+#   sudo cp .env.example /etc/anti-bird/.env
+#   sudo chown root:anti-bird /etc/anti-bird/config.yaml
+#   sudo chmod 640 /etc/anti-bird/config.yaml
+#   sudo chown root:root /etc/anti-bird/.env
+#   sudo chmod 600 /etc/anti-bird/.env
+#   sudo chown -R anti-bird:anti-bird /var/lib/anti-bird
+#   sudo cp deploy/systemd/anti-bird.service /etc/systemd/system/anti-bird.service
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now anti-bird.service
+#
+# Note: systemd reads EnvironmentFile= as root before dropping privileges to
+# User=anti-bird, keeping /etc/anti-bird/.env unreadable to unprivileged users.
+# Update detector.model_path, observability.log_path, and observability.snapshots.directory
+# in /etc/anti-bird/config.yaml to match /opt/anti-bird/models and /var/lib/anti-bird.
+# Stopping the service sends SIGTERM, triggering the Tapo smart plug OFF fail-safe
+# before exit (within TimeoutStopSec=15).
+
+[Unit]
+Description=Local privacy-first anti-bird CV detection and deterrence service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=anti-bird
+Group=anti-bird
+WorkingDirectory=/var/lib/anti-bird
+EnvironmentFile=/etc/anti-bird/.env
+ExecStart=/opt/anti-bird/.venv/bin/anti-bird run --config /etc/anti-bird/config.yaml
+Restart=on-failure
+RestartSec=5
+KillSignal=SIGTERM
+TimeoutStopSec=15
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/anti-bird
+
+[Install]
+WantedBy=multi-user.target

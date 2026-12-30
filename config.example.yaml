@@ -1,0 +1,111 @@
+# Example configuration for anti-bird-system (Tapo C200 + Tapo P100/P110).
+#
+# Copy this file to config.yaml and adjust IP addresses, Protected Zone vertices,
+# and file paths for your host (Docker defaults shown below).
+#
+# SECURITY: Never put camera or Tapo credentials in YAML.
+# Store secrets exclusively in .env (see .env.example) or environment variables.
+
+# Polygon vertices (in pixels) matching your camera sub-stream resolution
+# (Tapo C200 stream2 is typically 640x360). Run `anti-bird snapshot` to verify.
+protected_zone:
+  vertices:
+    - { x: 160, y: 80 }
+    - { x: 480, y: 80 }
+    - { x: 480, y: 280 }
+    - { x: 160, y: 280 }
+
+# Sliding-window Confirmed Presence thresholds.
+# IMPORTANT: To confirm a motionless perched bird across periodic heartbeats, set
+# window_seconds >= heartbeat_seconds * (min_detections - 1).
+# Example: 10.0 * (3 - 1) = 20.0s, so 30.0s allows one missed heartbeat without reset.
+confirmed_presence:
+  min_detections: 3
+  window_seconds: 30.0
+
+# Local wall-clock Active Window with [start, end) semantics.
+# Always quote "HH:MM" strings so YAML does not parse them as numbers.
+# Equal start and end means 24/7; start > end wraps overnight across midnight.
+active_window:
+  start: "06:00"
+  end: "19:00"
+
+# Quiet interval after each Deterrence Pulse and rolling 60-minute cap.
+cooldown_seconds: 120.0
+max_activations_per_hour: 10
+
+# Randomized relay-safe Deterrence Pulse bounds (minimum >= 3.0s protects Tapo relay).
+pulse:
+  min_on_seconds: 3.0
+  max_on_seconds: 6.0
+  min_off_seconds: 3.0
+  max_off_seconds: 5.0
+  min_segments: 1
+  max_segments: 2
+
+# RTSP camera settings (non-secret only; credentials come from .env / env vars).
+# Use a bare RFC 1918 LAN IP or hostname (no scheme, credentials, or port).
+camera:
+  host: "192.168.1.50"
+  port: 554
+  stream_path: "stream2"
+  sample_fps: 2.0
+  reconnect_initial_seconds: 1.0
+  reconnect_max_seconds: 30.0
+  stale_frame_timeout_seconds: 10.0
+
+# CPU-only ONNX Runtime YOLO detector (ADR-0001).
+# Default class IDs match pretrained COCO YOLOv11n. For a custom fine-tuned model
+# (e.g., exported from a DGX Spark), update model_path and class ID mappings below
+# while retaining veto classes if Safety Veto protection is required.
+detector:
+  model_path: /models/yolo11n.onnx
+  input_size: 640
+  confidence_threshold: 0.25
+  iou_threshold: 0.45
+  bird_class_ids:
+    14: bird
+  veto_class_ids:
+    0: person
+    15: cat
+    16: dog
+  bird_labels:
+    - bird
+
+# Full-frame Safety Veto suppresses Deterrence Pulses when any veto class appears
+# anywhere in the frame, even outside the Protected Zone.
+safety_veto:
+  enabled: true
+  veto_labels:
+    - person
+    - cat
+    - dog
+
+# Protected Zone pixel-difference motion gate with periodic heartbeat scan.
+# Heartbeat ensures motionless perched or nesting birds are still inspected.
+motion_gate:
+  enabled: true
+  diff_threshold: 20.0
+  min_changed_ratio: 0.01
+  heartbeat_seconds: 10.0
+  blur_kernel_size: 5
+
+# Local-LAN TP-Link Tapo P100/P110 actuator settings (ADR-0002).
+# Credentials (TAPO_USERNAME / TAPO_PASSWORD) are loaded strictly from env / .env.
+actuator:
+  tapo_host: "192.168.1.60"
+  min_segment_seconds: 3.0
+  hard_max_on_seconds: 15.0
+
+# Local-only rotating JSONL event log and opt-in annotated JPEG snapshots.
+# For systemd installs, update paths to /var/lib/anti-bird/logs and /var/lib/anti-bird/snapshots.
+observability:
+  log_path: /data/logs/events.jsonl
+  log_max_bytes: 5242880
+  log_backup_count: 3
+  snapshots:
+    enabled: false
+    directory: /data/snapshots
+    max_age_days: 7.0
+    max_total_mb: 200.0
+    jpeg_quality: 85
