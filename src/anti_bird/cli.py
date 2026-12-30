@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import math
 import signal
 import threading
@@ -29,6 +30,7 @@ from anti_bird.adapters.tapo_actuator import (
 from anti_bird.annotate import annotate_frame
 from anti_bird.config import AppConfig, format_validation_error, format_yaml_error, load_config
 from anti_bird.domain import DecisionKind, DeterrencePulse, Frame, PulseSegment
+from anti_bird.observability import EventKind, JsonlEventSink, SnapshotStore
 from anti_bird.pipeline import DetectionPipeline
 from anti_bird.ports import Clock, DeterrentActuator, FrameSource, ObjectDetector
 from anti_bird.secrets import (
@@ -36,6 +38,7 @@ from anti_bird.secrets import (
     TapoCredentials,
     load_rtsp_endpoint,
     load_tapo_credentials,
+    redact_urls_in_text,
 )
 
 app = typer.Typer(
@@ -104,6 +107,36 @@ def _resolve_veto_config(app_config: AppConfig, *, no_veto: bool) -> tuple[AppCo
     return app_config, "enabled"
 
 
+def _build_event_sink(config: AppConfig, clock: Clock) -> JsonlEventSink:
+    """Build the rotating local JSONL EventSink configured for this run."""
+    return JsonlEventSink(
+        log_path=config.observability.log_path,
+        max_bytes=config.observability.log_max_bytes,
+        backup_count=config.observability.log_backup_count,
+        clock=clock,
+    )
+
+
+def _build_snapshot_store(config: AppConfig, clock: Clock) -> SnapshotStore:
+    """Build the opt-in local annotated JPEG SnapshotStore configured for this run."""
+    return SnapshotStore(
+        config=config.observability.snapshots,
+        zone=config.protected_zone.to_polygon(),
+        clock=clock,
+    )
+
+
+def _format_snapshot_status(config: AppConfig) -> str:
+    if config.observability.snapshots.enabled:
+        return f"enabled ({config.observability.snapshots.directory})"
+    return "disabled (RAM-only)"
+
+
+def _safe_emit_error(event_sink: JsonlEventSink, kind: EventKind, message: str) -> None:
+    with contextlib.suppress(Exception):
+        event_sink.emit_error(kind, message)
+
+
 def _make_stderr_writer() -> StreamErrorCallback:
     lock = threading.Lock()
 
@@ -114,16 +147,29 @@ def _make_stderr_writer() -> StreamErrorCallback:
     return _write
 
 
+def _make_stream_error_handler(
+    stderr_writer: StreamErrorCallback,
+    event_sink: JsonlEventSink,
+) -> StreamErrorCallback:
+    def _handle(message: str) -> None:
+        redacted = redact_urls_in_text(message)
+        _safe_emit_error(event_sink, EventKind.STREAM_ERROR, redacted)
+        with contextlib.suppress(OSError):
+            stderr_writer(redacted)
+
+    return _handle
+
+
 @app.callback()
 def _root() -> None:
     """Keep subcommand dispatch explicit (e.g., `anti-bird replay ...`)."""
 
 
 class _SystemClock:
-    """Live wall-clock and monotonic time source."""
+    """Live timezone-aware local wall-clock and monotonic time source."""
 
     def now(self) -> datetime:
-        return datetime.now()
+        return datetime.now().astimezone()
 
     def monotonic(self) -> float:
         return time.monotonic()
@@ -214,7 +260,7 @@ def replay(
     app_config = _load_app_config(config)
     try:
         app_config, veto_status = _resolve_veto_config(app_config, no_veto=no_veto)
-        clock = _ReplayClock(start_wall=datetime.now())
+        clock = _ReplayClock(start_wall=datetime.now().astimezone())
         detector = _build_detector(app_config)
         media_source = LocalMediaSource(
             path=path,
@@ -226,22 +272,31 @@ def replay(
         raise typer.Exit(code=1) from exc
 
     actuator = DryRunActuator()
+    event_sink = _build_event_sink(app_config, clock)
+    snapshot_store = _build_snapshot_store(app_config, clock)
     pipeline = DetectionPipeline(
         config=app_config,
         frame_source=_ClockSyncedFrameSource(media_source, clock),
         detector=detector,
         actuator=actuator,
         clock=clock,
+        event_sink=event_sink,
+        snapshot_store=snapshot_store,
     )
     try:
         summary = pipeline.run()
     except (ValueError, OSError) as exc:
-        typer.echo(f"Error: {exc}", err=True)
+        redacted_err = redact_urls_in_text(str(exc))
+        typer.echo(f"Error: {redacted_err}", err=True)
         raise typer.Exit(code=1) from exc
+    finally:
+        event_sink.close()
 
     typer.echo(f"Replay source: {path}")
     typer.echo("Actuator mode: dry-run (no hardware accessed)")
     typer.echo(f"Safety Veto: {veto_status}")
+    typer.echo(f"Event log: {app_config.observability.log_path}")
+    typer.echo(f"Snapshots: {_format_snapshot_status(app_config)}")
     typer.echo(f"Frames processed: {summary.frames_processed}")
     typer.echo(f"Pulses fired: {summary.pulses_fired}")
     _print_decision_breakdown(summary.decision_counts)
@@ -288,13 +343,16 @@ def snapshot(
     source: RtspFrameSource | None = None
     output_path = output.expanduser()
     emit_stderr = _make_stderr_writer()
+    clock = _SystemClock()
+    event_sink = _build_event_sink(app_config, clock)
+    on_stream_error = _make_stream_error_handler(emit_stderr, event_sink)
     try:
         source = _build_rtsp_source(
             app_config,
             endpoint,
-            _SystemClock(),
+            clock,
             stop_event,
-            emit_stderr,
+            on_stream_error,
         )
         frame = source.read_one(timeout_seconds=timeout)
         annotated = annotate_frame(frame.image, app_config.protected_zone.to_polygon())
@@ -309,11 +367,17 @@ def snapshot(
                 "(check output path and file extension)."
             )
     except (RtspStreamError, OSError, ValueError) as exc:
-        emit_stderr(f"Error: {exc}")
+        redacted_err = redact_urls_in_text(str(exc))
+        if isinstance(exc, RtspStreamError):
+            _safe_emit_error(event_sink, EventKind.STREAM_ERROR, redacted_err)
+        emit_stderr(f"Error: {redacted_err}")
         raise typer.Exit(code=1) from exc
     finally:
-        if source is not None:
-            source.close()
+        try:
+            if source is not None:
+                source.close()
+        finally:
+            event_sink.close()
 
     typer.echo(f"Snapshot saved: {output_path}")
     typer.echo(f"RTSP stream: {endpoint.redacted_url}")
@@ -365,6 +429,7 @@ def run(
         if dry_run
         else f"tapo ({app_config.actuator.tapo_host})"
     )
+    snapshot_status = _format_snapshot_status(app_config)
 
     stop_event = threading.Event()
     received_signal: int | None = None
@@ -375,6 +440,10 @@ def run(
     summary = None
     interrupted_by_signal = False
     emit_stderr = _make_stderr_writer()
+    clock = _SystemClock()
+    event_sink = _build_event_sink(app_config, clock)
+    snapshot_store = _build_snapshot_store(app_config, clock)
+    on_stream_error = _make_stream_error_handler(emit_stderr, event_sink)
 
     def _handle_stop(signum: int, _frame: Any) -> None:
         nonlocal received_signal
@@ -390,13 +459,12 @@ def run(
                     previous_handlers[sig] = prev
                 signal.signal(sig, _handle_stop)
 
-        clock = _SystemClock()
         source = _build_rtsp_source(
             app_config,
             endpoint,
             clock,
             stop_event,
-            emit_stderr,
+            on_stream_error,
         )
         pipeline = DetectionPipeline(
             config=app_config,
@@ -404,10 +472,14 @@ def run(
             detector=detector,
             actuator=actuator,
             clock=clock,
+            event_sink=event_sink,
+            snapshot_store=snapshot_store,
         )
         typer.echo(f"Starting live pipeline on {endpoint.redacted_url}")
         typer.echo(f"Actuator mode: {actuator_mode}")
         typer.echo(f"Safety Veto: {veto_status}")
+        typer.echo(f"Event log: {app_config.observability.log_path}")
+        typer.echo(f"Snapshots: {snapshot_status}")
 
         pipeline_started = True
         summary = pipeline.run()
@@ -416,23 +488,35 @@ def run(
         if received_signal is None:
             received_signal = exc.signum
         if not exc.off_confirmed:
-            emit_stderr(f"Error: {exc}")
+            redacted_err = redact_urls_in_text(str(exc))
+            _safe_emit_error(event_sink, EventKind.ACTUATOR_ERROR, redacted_err)
+            emit_stderr(f"Error: {redacted_err}")
             raise typer.Exit(code=128 + exc.signum) from exc
         interrupted_by_signal = True
     except (ActuatorError, RtspStreamError, OSError, ValueError) as exc:
-        emit_stderr(f"Error: {exc}")
+        redacted_err = redact_urls_in_text(str(exc))
+        if isinstance(exc, RtspStreamError):
+            _safe_emit_error(event_sink, EventKind.STREAM_ERROR, redacted_err)
+        emit_stderr(f"Error: {redacted_err}")
         raise typer.Exit(code=1) from exc
     finally:
         try:
-            if not pipeline_started:
-                try:
-                    if source is not None:
-                        source.close()
-                finally:
+            try:
+                if not pipeline_started:
                     try:
-                        actuator.shutdown_off()
-                    except ActuatorError as shutdown_exc:
-                        emit_stderr(f"Warning: {shutdown_exc}")
+                        if source is not None:
+                            source.close()
+                    finally:
+                        try:
+                            actuator.shutdown_off()
+                        except ActuatorError as shutdown_exc:
+                            redacted_shutdown = redact_urls_in_text(str(shutdown_exc))
+                            _safe_emit_error(
+                                event_sink, EventKind.ACTUATOR_ERROR, redacted_shutdown
+                            )
+                            emit_stderr(f"Warning: {redacted_shutdown}")
+            finally:
+                event_sink.close()
         finally:
             if is_main:
                 for sig, prev in previous_handlers.items():
@@ -441,6 +525,8 @@ def run(
     typer.echo(f"RTSP stream: {endpoint.redacted_url}")
     typer.echo(f"Actuator mode: {actuator_mode}")
     typer.echo(f"Safety Veto: {veto_status}")
+    typer.echo(f"Event log: {app_config.observability.log_path}")
+    typer.echo(f"Snapshots: {snapshot_status}")
     if received_signal is not None:
         typer.echo(f"Shutdown reason: {signal.Signals(received_signal).name}")
     if interrupted_by_signal or summary is None:

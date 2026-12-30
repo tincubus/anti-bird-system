@@ -277,14 +277,29 @@ def test_load_rtsp_endpoint_prefers_rtsp_url_and_validates_without_leaking() -> 
         "rtsp://camuser:bad?secret@192.168.1.25:554/stream2",
         "rtsp://camuser:bad#secret@192.168.1.25:554/stream2",
         "rtsp://camuser:badsecret@192.168.1.25:0/stream2",
+        "rtsp://camuser:bad secret@192.168.1.25:554/stream2",
+        "rtsp://camuser:bad'secret@192.168.1.25:554/stream2",
+        'rtsp://camuser:bad"secret@192.168.1.25:554/stream2',
+        "rtsp://camuser:bad<secret@192.168.1.25:554/stream2",
+        "rtsp://camuser:bad>secret@192.168.1.25:554/stream2",
+        "rtsp://camuser:pw@192.168.1.25:554/stream2?tok=bad secret",
         "not-even-a-url-badsecret",
     ):
         with pytest.raises(ValueError) as exc_info:
             load_rtsp_endpoint(CameraConfig(), environ={"RTSP_URL": bad_url})
-        assert "badsecret" not in str(exc_info.value)
-        assert "bad/secret" not in str(exc_info.value)
-        assert "bad?secret" not in str(exc_info.value)
-        assert "bad#secret" not in str(exc_info.value)
+        msg = str(exc_info.value)
+        for leaked in (
+            "badsecret",
+            "bad/secret",
+            "bad?secret",
+            "bad#secret",
+            "bad secret",
+            "bad'secret",
+            'bad"secret',
+            "bad<secret",
+            "bad>secret",
+        ):
+            assert leaked not in msg
 
 
 def test_load_rtsp_endpoint_builds_encoded_url_from_camera_config_and_env() -> None:
