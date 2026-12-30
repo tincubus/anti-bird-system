@@ -165,10 +165,10 @@ def _root() -> None:
 
 
 class _SystemClock:
-    """Live wall-clock and monotonic time source."""
+    """Live timezone-aware local wall-clock and monotonic time source."""
 
     def now(self) -> datetime:
-        return datetime.now()
+        return datetime.now().astimezone()
 
     def monotonic(self) -> float:
         return time.monotonic()
@@ -285,7 +285,8 @@ def replay(
     try:
         summary = pipeline.run()
     except (ValueError, OSError) as exc:
-        typer.echo(f"Error: {exc}", err=True)
+        redacted_err = redact_urls_in_text(str(exc))
+        typer.echo(f"Error: {redacted_err}", err=True)
         raise typer.Exit(code=1) from exc
     finally:
         event_sink.close()
@@ -365,9 +366,10 @@ def snapshot(
                 "(check output path and file extension)."
             )
     except (RtspStreamError, OSError, ValueError) as exc:
+        redacted_err = redact_urls_in_text(str(exc))
         if isinstance(exc, RtspStreamError):
-            _safe_emit_error(event_sink, EventKind.STREAM_ERROR, str(exc))
-        emit_stderr(f"Error: {exc}")
+            _safe_emit_error(event_sink, EventKind.STREAM_ERROR, redacted_err)
+        emit_stderr(f"Error: {redacted_err}")
         raise typer.Exit(code=1) from exc
     finally:
         try:
@@ -485,14 +487,16 @@ def run(
         if received_signal is None:
             received_signal = exc.signum
         if not exc.off_confirmed:
-            _safe_emit_error(event_sink, EventKind.ACTUATOR_ERROR, str(exc))
-            emit_stderr(f"Error: {exc}")
+            redacted_err = redact_urls_in_text(str(exc))
+            _safe_emit_error(event_sink, EventKind.ACTUATOR_ERROR, redacted_err)
+            emit_stderr(f"Error: {redacted_err}")
             raise typer.Exit(code=128 + exc.signum) from exc
         interrupted_by_signal = True
     except (ActuatorError, RtspStreamError, OSError, ValueError) as exc:
-        if isinstance(exc, (RtspStreamError, OSError)):
-            _safe_emit_error(event_sink, EventKind.STREAM_ERROR, str(exc))
-        emit_stderr(f"Error: {exc}")
+        redacted_err = redact_urls_in_text(str(exc))
+        if isinstance(exc, RtspStreamError):
+            _safe_emit_error(event_sink, EventKind.STREAM_ERROR, redacted_err)
+        emit_stderr(f"Error: {redacted_err}")
         raise typer.Exit(code=1) from exc
     finally:
         try:
@@ -505,10 +509,11 @@ def run(
                         try:
                             actuator.shutdown_off()
                         except ActuatorError as shutdown_exc:
+                            redacted_shutdown = redact_urls_in_text(str(shutdown_exc))
                             _safe_emit_error(
-                                event_sink, EventKind.ACTUATOR_ERROR, str(shutdown_exc)
+                                event_sink, EventKind.ACTUATOR_ERROR, redacted_shutdown
                             )
-                            emit_stderr(f"Warning: {shutdown_exc}")
+                            emit_stderr(f"Warning: {redacted_shutdown}")
             finally:
                 event_sink.close()
         finally:

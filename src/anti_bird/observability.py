@@ -81,6 +81,14 @@ class EventRecord:
             object.__setattr__(self, "reason", redact_urls_in_text(self.reason))
         if self.error is not None:
             object.__setattr__(self, "error", redact_urls_in_text(self.error))
+        if self.pulse is not None:
+            raw_reason = self.pulse.get("reason")
+            if isinstance(raw_reason, str):
+                redacted_reason = redact_urls_in_text(raw_reason)
+                if redacted_reason != raw_reason:
+                    copied_pulse = dict(self.pulse)
+                    copied_pulse["reason"] = redacted_reason
+                    object.__setattr__(self, "pulse", copied_pulse)
 
     def to_json_line(self) -> str:
         """Serialize this record to a deterministic single-line JSON string."""
@@ -181,9 +189,8 @@ class JsonlEventSink:
 
 
 def _to_utc_datetime(moment: datetime) -> datetime:
-    if moment.tzinfo is not None:
-        return moment.astimezone(UTC)
-    return moment.replace(tzinfo=UTC)
+    # `astimezone(UTC)` interprets naive datetimes as system local time (matching .timestamp()).
+    return moment.astimezone(UTC)
 
 
 def _list_managed_snapshots(directory: Path) -> list[tuple[Path, float, int]]:
@@ -229,7 +236,7 @@ class SnapshotStore:
             else:
                 survivors.append((path, mtime, size))
 
-        survivors.sort(key=lambda item: (item[1], item[0] == protected, item[0].name))
+        survivors.sort(key=lambda item: (item[0] == protected, item[1], item[0].name))
         total_bytes = sum(item[2] for item in survivors)
         for path, _mtime, size in survivors:
             if total_bytes <= max_total_bytes:
@@ -254,6 +261,13 @@ class SnapshotStore:
         finally:
             if tmp_path is not None:
                 tmp_path.unlink(missing_ok=True)
+
+    def _next_unique_path_locked(self, directory: Path, ts_slug: str, event: EventKind) -> Path:
+        while True:
+            self._sequence += 1
+            candidate = directory / f"{ts_slug}_{event.value}_{self._sequence:06d}.jpg"
+            if not candidate.exists():
+                return candidate
 
     def save_annotated(
         self,
@@ -290,9 +304,8 @@ class SnapshotStore:
 
             directory = self._config.directory
             directory.mkdir(parents=True, exist_ok=True)
-            self._sequence += 1
             ts_slug = utc_now.strftime("%Y%m%dT%H%M%S_%fZ")
-            dest = directory / f"{ts_slug}_{event.value}_{self._sequence:06d}.jpg"
+            dest = self._next_unique_path_locked(directory, ts_slug, event)
             self._write_atomic(dest, payload, now_ts)
             self._prune_locked(
                 now_ts=now_ts,

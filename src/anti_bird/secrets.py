@@ -159,8 +159,6 @@ def redact_urls_in_text(text: str) -> str:
         raw = match.group(0)
         core = raw.rstrip(_TRAILING_URL_PUNCTUATION)
         trailing = raw[len(core) :]
-        if "://" not in core:
-            return raw
         return f"{redact_url(core)}{trailing}"
 
     return _EMBEDDED_URL_PATTERN.sub(_replace, text)
@@ -247,6 +245,11 @@ def load_rtsp_endpoint(
     raw_url = source.get(_RTSP_URL_VAR)
     cleaned_url = raw_url.strip() if isinstance(raw_url, str) else ""
     if cleaned_url:
+        if any(ch.isspace() or ch in "'\"<>" for ch in cleaned_url):
+            raise ValueError(
+                "Invalid RTSP_URL: unencoded whitespace, quotes, or angle brackets are not "
+                "allowed; percent-encode special characters or use RTSP_USERNAME/RTSP_PASSWORD."
+            ) from None
         parts = _split_url_parts(cleaned_url)
         if parts is None:
             raise ValueError(

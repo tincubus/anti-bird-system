@@ -63,28 +63,33 @@ class DetectionPipeline:
         frame: Frame,
         event: EventKind,
         detections: Sequence[Detection],
-    ) -> str | None:
+    ) -> tuple[str | None, str | None]:
         if self._snapshot_store is None:
-            return None
-        saved = self._snapshot_store.save_annotated(frame, event, detections)
-        return str(saved) if saved is not None else None
+            return None, None
+        try:
+            saved = self._snapshot_store.save_annotated(frame, event, detections)
+        except (OSError, RuntimeError) as exc:
+            return None, f"Snapshot write failed ({type(exc).__name__})."
+        return (str(saved) if saved is not None else None), None
 
     def _emit_decision(self, frame: Frame, decision: PolicyDecision) -> None:
         if self._event_sink is None and self._snapshot_store is None:
             return
         if decision.kind is DecisionKind.TRIGGERED:
             event_kind = EventKind.TRIGGER
-            snapshot_path = self._save_snapshot(frame, event_kind, decision.bird_detections)
+            snapshot_path, snapshot_error = self._save_snapshot(
+                frame, event_kind, decision.bird_detections
+            )
         elif decision.kind is DecisionKind.SAFETY_VETO:
             event_kind = EventKind.SAFETY_VETO
-            snapshot_path = self._save_snapshot(
+            snapshot_path, snapshot_error = self._save_snapshot(
                 frame,
                 event_kind,
                 decision.bird_detections + decision.veto_detections,
             )
         elif decision.kind is DecisionKind.HOURLY_CAP_REACHED:
             event_kind = EventKind.HOURLY_CAP_SUPPRESSED
-            snapshot_path = None
+            snapshot_path, snapshot_error = None, None
         else:
             return
 
@@ -99,6 +104,7 @@ class DetectionPipeline:
                 veto_detections=tuple(serialize_detection(d) for d in decision.veto_detections),
                 pulse=serialize_pulse(decision.pulse) if decision.pulse is not None else None,
                 snapshot_path=snapshot_path,
+                error=snapshot_error,
             )
         )
 

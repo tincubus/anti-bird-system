@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import threading
-from datetime import datetime, timedelta
+import time
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -22,7 +24,6 @@ from anti_bird.adapters.tapo_actuator import ActuatorConnectionError, SignalInte
 from anti_bird.cli import app
 from anti_bird.config import (
     AppConfig,
-    ObservabilityConfig,
     SnapshotConfig,
     format_validation_error,
     load_config,
@@ -144,11 +145,13 @@ def test_observability_config_resolves_custom_absolute_and_tilde_paths(
         ("snapshots", "max_age_days", -1.0),
         ("snapshots", "max_age_days", float("nan")),
         ("snapshots", "max_age_days", float("inf")),
+        ("snapshots", "max_age_days", 1e308),
         ("snapshots", "max_age_days", True),
         ("snapshots", "max_total_mb", 0.0),
         ("snapshots", "max_total_mb", -5.0),
         ("snapshots", "max_total_mb", float("nan")),
         ("snapshots", "max_total_mb", float("inf")),
+        ("snapshots", "max_total_mb", 1e308),
         ("snapshots", "max_total_mb", False),
         ("snapshots", "jpeg_quality", 0),
         ("snapshots", "jpeg_quality", 101),
@@ -187,18 +190,47 @@ def test_observability_config_forbids_unknown_fields(tmp_path: Path) -> None:
 def test_redact_urls_in_text_scrubs_credentials_and_preserves_punctuation() -> None:
     text = (
         "Failed on rtsp://admin:s3cr3t@192.168.1.25:554/stream2, "
-        "fallback (https://alice:pw99@example.com/hook?token=tok123); retrying."
+        "fallback (https://alice:pw99@example.com/hook?token=tok123); "
+        "ipv6='rtsp://u6:p6@[::1]:8554/live;sid=mat1#frag99' "
+        'bad="rtsps://u7:p7@host/a@b" <rtsp://u8:p8@10.0.0.1/s>; retrying.'
     )
     scrubbed = redact_urls_in_text(text)
 
-    assert "s3cr3t" not in scrubbed
-    assert "admin" not in scrubbed
-    assert "pw99" not in scrubbed
-    assert "alice" not in scrubbed
-    assert "tok123" not in scrubbed
+    for secret in (
+        "s3cr3t",
+        "admin",
+        "pw99",
+        "alice",
+        "tok123",
+        "p6",
+        "mat1",
+        "frag99",
+        "p7",
+        "p8",
+    ):
+        assert secret not in scrubbed
     assert "rtsp://***:***@192.168.1.25:554/stream2," in scrubbed
     assert "(https://***:***@example.com/hook?token=***);" in scrubbed
+    assert "ipv6='rtsp://***:***@[::1]:8554/live;sid=***#***'" in scrubbed
+    assert 'bad="rtsps://<redacted>"' in scrubbed
+    assert "<rtsp://***:***@10.0.0.1/s>;" in scrubbed
     assert scrubbed.endswith("retrying.")
+
+
+def test_event_record_redacts_pulse_reason_without_mutating_caller_dict() -> None:
+    original_pulse: dict[str, object] = {
+        "segments": [{"on_seconds": 3.0, "off_seconds": 3.0}],
+        "reason": "Triggered via rtsp://u:pulse_secret@192.168.1.25:554/stream2",
+    }
+    record = EventRecord(
+        timestamp="2026-06-01T09:30:00+00:00",
+        event=EventKind.TRIGGER,
+        pulse=original_pulse,
+    )
+    assert "pulse_secret" in str(original_pulse["reason"])
+    assert record.pulse is not None
+    assert "pulse_secret" not in str(record.pulse["reason"])
+    assert "rtsp://***:***@192.168.1.25:554/stream2" in str(record.pulse["reason"])
 
 
 def test_jsonl_sink_lazy_dir_schema_redaction_and_nan_rejection(tmp_path: Path) -> None:
@@ -471,35 +503,51 @@ def test_snapshot_store_prunes_oldest_first_by_size_and_rejects_oversized_single
     tmp_path: Path,
 ) -> None:
     snap_dir = tmp_path / "budget"
-    clock = VirtualClock(datetime(2026, 6, 1, 12, 0, 0))
+    clock = VirtualClock(datetime(2026, 6, 1, 12, 0, 0, tzinfo=UTC))
     probe_store = SnapshotStore(
         SnapshotConfig(enabled=True, directory=snap_dir, max_total_mb=10.0),
         _test_zone(),
         clock,
     )
     bird = (Detection("bird", 0.85, BoundingBox(30.0, 30.0, 70.0, 70.0)),)
-    first = probe_store.save_annotated(_textured_frame(clock, 0), EventKind.TRIGGER, bird)
-    assert first is not None
-    single_size = first.stat().st_size
+    oldest = probe_store.save_annotated(_textured_frame(clock, 0), EventKind.TRIGGER, bird)
+    assert oldest is not None
+    single_size = oldest.stat().st_size
 
     # Budget holds strictly 2 snapshots of this size.
     budget_mb = (single_size * 2 + 512) / (1024.0 * 1024.0)
+    # New SnapshotStore instance at the same frozen timestamp must NOT overwrite `oldest`.
     store = SnapshotStore(
         SnapshotConfig(enabled=True, directory=snap_dir, max_age_days=30.0, max_total_mb=budget_mb),
         _test_zone(),
         clock,
     )
-    # Pre-seed an older file sharing the exact same mtime as the next save; new save must win.
-    same_mtime_peer = snap_dir / "zzz_preseeded.jpg"
-    same_mtime_peer.write_bytes(first.read_bytes())
-    os.utime(same_mtime_peer, (first.stat().st_mtime, first.stat().st_mtime))
+    clock.advance(1.0)
+    middle = store.save_annotated(_textured_frame(clock, 1), EventKind.TRIGGER, bird)
+    assert middle is not None and middle != oldest
+    assert oldest.exists() and middle.exists()
 
-    second = store.save_annotated(_textured_frame(clock, 1), EventKind.TRIGGER, bird)
-    assert second is not None and second.exists()
-    managed = [p for p in snap_dir.glob("*.jpg")]
+    # Third snapshot triggers oldest-first eviction: `oldest` is removed, `middle` + `newest` stay.
+    clock.advance(1.0)
+    newest = store.save_annotated(_textured_frame(clock, 2), EventKind.TRIGGER, bird)
+    assert newest is not None and newest.exists()
+    assert not oldest.exists()
+    assert middle.exists()
+    managed = list(snap_dir.glob("*.jpg"))
     total_bytes = sum(p.stat().st_size for p in managed)
     assert total_bytes <= budget_mb * 1024.0 * 1024.0
-    assert second in managed
+    assert set(managed) == {middle, newest}
+
+    # Same frozen timestamp on a fresh SnapshotStore instance creates a distinct filename.
+    restart_store = SnapshotStore(
+        SnapshotConfig(enabled=True, directory=snap_dir, max_age_days=30.0, max_total_mb=10.0),
+        _test_zone(),
+        clock,
+    )
+    duplicate_ts = restart_store.save_annotated(_textured_frame(clock, 3), EventKind.TRIGGER, bird)
+    assert duplicate_ts is not None
+    assert duplicate_ts != newest
+    assert newest.exists() and duplicate_ts.exists()
 
     # Tiny budget smaller than a single encoded JPEG returns None and leaves no dangling path.
     tiny_store = SnapshotStore(
@@ -507,9 +555,67 @@ def test_snapshot_store_prunes_oldest_first_by_size_and_rejects_oversized_single
         _test_zone(),
         clock,
     )
-    oversized = tiny_store.save_annotated(_textured_frame(clock, 2), EventKind.TRIGGER, bird)
+    oversized = tiny_store.save_annotated(_textured_frame(clock, 4), EventKind.TRIGGER, bird)
     assert oversized is None
     assert list(snap_dir.glob("*.jpg")) == []
+
+
+def test_snapshot_store_keeps_protected_file_even_when_peer_has_future_mtime(
+    tmp_path: Path,
+) -> None:
+    snap_dir = tmp_path / "future_peer"
+    clock = VirtualClock(datetime(2026, 6, 1, 12, 0, 0, tzinfo=UTC))
+    probe = SnapshotStore(
+        SnapshotConfig(enabled=True, directory=snap_dir, max_total_mb=10.0),
+        _test_zone(),
+        clock,
+    )
+    bird = (Detection("bird", 0.9, BoundingBox(30.0, 30.0, 70.0, 70.0)),)
+    seed = probe.save_annotated(_textured_frame(clock, 0), EventKind.TRIGGER, bird)
+    assert seed is not None
+    seed_size = seed.stat().st_size
+    future_ts = (clock.now() + timedelta(days=5)).timestamp()
+    os.utime(seed, (future_ts, future_ts))
+
+    # Budget fits only 1 snapshot; newly written file must survive despite peer's future mtime.
+    budget_mb = (seed_size + 512) / (1024.0 * 1024.0)
+    store = SnapshotStore(
+        SnapshotConfig(enabled=True, directory=snap_dir, max_age_days=30.0, max_total_mb=budget_mb),
+        _test_zone(),
+        clock,
+    )
+    fresh = store.save_annotated(_textured_frame(clock, 1), EventKind.TRIGGER, bird)
+    assert fresh is not None and fresh.exists()
+    assert not seed.exists()
+
+
+def test_snapshot_store_interprets_naive_datetime_as_local_time(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if not hasattr(time, "tzset"):
+        pytest.skip("time.tzset not available on this platform")
+    monkeypatch.setenv("TZ", "America/Los_Angeles")
+    time.tzset()
+    try:
+        naive_local = datetime(2026, 6, 1, 12, 0, 0)  # 19:00 UTC (PDT = UTC-7)
+        expected_ts = naive_local.timestamp()
+        clock = VirtualClock(naive_local)
+        store = SnapshotStore(
+            SnapshotConfig(enabled=True, directory=tmp_path / "tz_snaps", max_total_mb=10.0),
+            _test_zone(),
+            clock,
+        )
+        saved = store.save_annotated(
+            _textured_frame(clock, 0),
+            EventKind.TRIGGER,
+            (Detection("bird", 0.9, BoundingBox(30.0, 30.0, 70.0, 70.0)),),
+        )
+        assert saved is not None
+        assert saved.name.startswith("20260601T190000_000000Z_")
+        assert saved.stat().st_mtime == pytest.approx(expected_ts, abs=1e-3)
+    finally:
+        monkeypatch.undo()
+        time.tzset()
 
 
 def _pipeline_config(
@@ -706,29 +812,37 @@ def test_pipeline_logs_sanitized_actuator_error_and_preserves_shutdown(
     assert "RuntimeError" in error_records[0]["error"]
 
 
+@pytest.mark.parametrize("fail_phase", ["startup_safe_off", "fire", "shutdown_off"])
 def test_pipeline_failing_event_sink_never_masks_actuator_error_or_skips_shutdown(
-    tmp_path: Path,
+    tmp_path: Path, fail_phase: str
 ) -> None:
     cfg = _pipeline_config(tmp_path, snapshots_enabled=False, max_activations_per_hour=2)
-    cfg = cfg.model_copy(update={"observability": ObservabilityConfig()})
     start = datetime(2026, 6, 1, 10, 0, 0)
     clock = VirtualClock(start)
-    source = FakeFrameSource(clock, [(start, 0.0)])
+    source = FakeFrameSource(clock, [(start, 0.0), (start + timedelta(seconds=1), 1.0)])
+    bird = Detection("bird", 0.9, BoundingBox(40.0, 40.0, 80.0, 80.0))
     shutdowns: list[bool] = []
+    emitted_kinds: list[EventKind] = []
 
     class _ExplodingActuator:
         def startup_safe_off(self) -> None:
-            raise RuntimeError("primary actuator failure")
+            if fail_phase == "startup_safe_off":
+                raise RuntimeError("primary actuator failure")
 
         def fire(self, _pulse: DeterrencePulse) -> None:
-            return None
+            if fail_phase == "fire":
+                raise RuntimeError("primary actuator failure")
 
         def shutdown_off(self) -> None:
             shutdowns.append(True)
+            if fail_phase == "shutdown_off":
+                raise RuntimeError("primary actuator failure")
 
-    class _BrokenSink:
-        def emit(self, _record: EventRecord) -> None:
-            raise OSError("disk full")
+    class _BrokenErrorSink:
+        def emit(self, record: EventRecord) -> None:
+            emitted_kinds.append(record.event)
+            if record.event is EventKind.ACTUATOR_ERROR:
+                raise OSError("disk full")
 
         def close(self) -> None:
             return None
@@ -737,14 +851,66 @@ def test_pipeline_failing_event_sink_never_masks_actuator_error_or_skips_shutdow
         DetectionPipeline(
             config=cfg,
             frame_source=source,
-            detector=ScriptedDetector({}),
+            detector=ScriptedDetector({0: (bird,), 1: (bird,)}),
             actuator=_ExplodingActuator(),
             clock=clock,
-            event_sink=_BrokenSink(),
+            event_sink=_BrokenErrorSink(),
         ).run()
 
     assert source.closed is True
     assert shutdowns == [True]
+    assert EventKind.ACTUATOR_ERROR in emitted_kinds
+
+
+@pytest.mark.parametrize(
+    "snap_exc",
+    [OSError("disk full secret-path"), RuntimeError("encode boom")],
+)
+def test_pipeline_snapshot_failure_logs_error_and_continues_fire(
+    tmp_path: Path, snap_exc: Exception
+) -> None:
+    cfg = _pipeline_config(tmp_path, snapshots_enabled=True, max_activations_per_hour=2)
+    start = datetime(2026, 6, 1, 10, 0, 0, tzinfo=UTC)
+    clock = VirtualClock(start)
+    source = FakeFrameSource(clock, [(start, 0.0), (start + timedelta(seconds=1), 1.0)])
+    bird = Detection("bird", 0.9, BoundingBox(40.0, 40.0, 80.0, 80.0))
+    detector = ScriptedDetector({0: (bird,), 1: (bird,)})
+    actuator = DryRunActuator()
+    event_sink = JsonlEventSink(cfg.observability.log_path, clock=clock)
+
+    class _FailingSnapshotStore(SnapshotStore):
+        def save_annotated(
+            self,
+            frame: Frame,
+            event: EventKind,
+            detections: Any,
+        ) -> Path | None:
+            del frame, event, detections
+            raise snap_exc
+
+    broken_store = _FailingSnapshotStore(
+        cfg.observability.snapshots,
+        cfg.protected_zone.to_polygon(),
+        clock,
+    )
+
+    summary = DetectionPipeline(
+        config=cfg,
+        frame_source=source,
+        detector=detector,
+        actuator=actuator,
+        clock=clock,
+        event_sink=event_sink,
+        snapshot_store=broken_store,
+    ).run()
+
+    assert summary.pulses_fired == 1
+    assert len(actuator.recorded_pulses) == 1
+    records = _read_jsonl(cfg.observability.log_path)
+    assert [r["event"] for r in records] == ["trigger"]
+    assert records[0]["snapshot_path"] is None
+    assert records[0]["error"] == f"Snapshot write failed ({type(snap_exc).__name__})."
+    assert "secret-path" not in records[0]["error"]
 
 
 def test_cli_replay_wires_event_log_and_opt_in_snapshots(
@@ -786,8 +952,6 @@ def test_cli_replay_wires_event_log_and_opt_in_snapshots(
 def test_cli_run_logs_stream_errors_and_actuator_errors_without_leaking_secrets(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import signal
-
     monkeypatch.setenv("RTSP_USERNAME", "camuser")
     monkeypatch.setenv("RTSP_PASSWORD", "rtsp-ultra-secret")
     monkeypatch.setenv("TAPO_USERNAME", "tapouser")
@@ -811,7 +975,7 @@ def test_cli_run_logs_stream_errors_and_actuator_errors_without_leaking_secrets(
             )
             if self._raise_exc is not None:
                 raise self._raise_exc
-            now = datetime(2026, 6, 1, 10, 0, 0)
+            now = datetime(2026, 6, 1, 10, 0, 0, tzinfo=UTC)
             img = np.zeros((120, 160, 3), dtype=np.uint8)
             yield Frame(image=img, timestamp=now, monotonic_time=0.0, sequence=0)
             yield Frame(image=img, timestamp=now, monotonic_time=1.0, sequence=1)
@@ -827,7 +991,10 @@ def test_cli_run_logs_stream_errors_and_actuator_errors_without_leaking_secrets(
     monkeypatch.setattr(
         "anti_bird.cli._build_rtsp_source",
         lambda _cfg, _ep, _clk, _stop, on_err: _ErroringSource(
-            on_err, raise_exc=RtspStreamError("stream timed out")
+            on_err,
+            raise_exc=RtspStreamError(
+                "stream timed out at rtsp://camuser:rtsp-ultra-secret@192.168.1.25:554/stream2"
+            ),
         ),
     )
 
@@ -835,6 +1002,8 @@ def test_cli_run_logs_stream_errors_and_actuator_errors_without_leaking_secrets(
     assert stream_fail.exit_code == 1
     assert f"Event log: {log_path}" in stream_fail.output
     assert "Snapshots: disabled (RAM-only)" in stream_fail.output
+    assert "rtsp-ultra-secret" not in stream_fail.output
+    assert "camuser" not in stream_fail.output
     assert not snap_dir.exists()
     raw_log = log_path.read_text(encoding="utf-8")
     assert "rtsp-ultra-secret" not in raw_log
@@ -842,7 +1011,28 @@ def test_cli_run_logs_stream_errors_and_actuator_errors_without_leaking_secrets(
     stream_records = _read_jsonl(log_path)
     assert [r["event"] for r in stream_records] == ["stream_error", "stream_error"]
     assert "rtsp://***:***@192.168.1.25:554/stream2" in stream_records[0]["error"]
-    assert "stream timed out" in stream_records[1]["error"]
+    assert "stream timed out at rtsp://***:***@192.168.1.25:554/stream2" in (
+        stream_records[1]["error"]
+    )
+    # _SystemClock emits timezone-aware ISO-8601 timestamps.
+    assert datetime.fromisoformat(stream_records[0]["timestamp"]).tzinfo is not None
+
+    # Local pipeline OSError must NOT be mislabeled as stream_error, and URLs are redacted.
+    log_path.unlink()
+    monkeypatch.setattr(
+        "anti_bird.cli._build_rtsp_source",
+        lambda _cfg, _ep, _clk, _stop, on_err: _ErroringSource(
+            on_err,
+            raise_exc=OSError(
+                "local disk error near rtsp://camuser:rtsp-ultra-secret@192.168.1.25:554/stream2"
+            ),
+        ),
+    )
+    local_os_fail = CliRunner().invoke(app, ["run", "--config", str(cfg_file), "--dry-run"])
+    assert local_os_fail.exit_code == 1
+    assert "rtsp-ultra-secret" not in local_os_fail.output
+    local_records = _read_jsonl(log_path)
+    assert [r["event"] for r in local_records] == ["stream_error"]
 
     # Fresh log path for unconfirmed SignalInterruptedError -> actuator_error.
     log_path.unlink()
@@ -913,17 +1103,25 @@ def test_cli_snapshot_logs_stream_error_and_stays_clean_when_none(
     out_path = tmp_path / "snap.png"
 
     class _OneShotSource:
-        def __init__(self, on_error: StreamErrorCallback, emit_err: bool) -> None:
+        def __init__(
+            self,
+            on_error: StreamErrorCallback,
+            emit_err: bool,
+            raise_exc: Exception | None = None,
+        ) -> None:
             self._on_error = on_error
             self._emit_err = emit_err
+            self._raise_exc = raise_exc
 
         def read_one(self, timeout_seconds: float = 10.0) -> Frame:
             del timeout_seconds
             if self._emit_err:
                 self._on_error("Retry rtsp://u:snap-pw-secret@192.168.1.25:554/stream2")
+            if self._raise_exc is not None:
+                raise self._raise_exc
             return Frame(
                 image=np.zeros((64, 64, 3), dtype=np.uint8),
-                timestamp=datetime(2026, 6, 1, 10, 0, 0),
+                timestamp=datetime(2026, 6, 1, 10, 0, 0, tzinfo=UTC),
                 monotonic_time=0.0,
                 sequence=0,
             )
@@ -961,8 +1159,39 @@ def test_cli_snapshot_logs_stream_error_and_stays_clean_when_none(
         app, ["snapshot", "--config", str(cfg_file), "--output", str(out_path)]
     )
     assert noisy.exit_code == 0, noisy.output
+    assert "snap-pw-secret" not in noisy.output
     raw_log = log_path.read_text(encoding="utf-8")
     assert "snap-pw-secret" not in raw_log
     records = _read_jsonl(log_path)
     assert [r["event"] for r in records] == ["stream_error"]
     assert "rtsp://***:***@192.168.1.25:554/stream2" in records[0]["error"]
+
+    # read_one() raising RtspStreamError logs redacted stream_error and redacts stderr.
+    log_path.unlink()
+
+    def _raise_builder(
+        _cfg: AppConfig,
+        _ep: RtspEndpoint,
+        _clk: Clock,
+        _stop: threading.Event,
+        on_err: StreamErrorCallback,
+    ) -> Any:
+        return _OneShotSource(
+            on_err,
+            emit_err=False,
+            raise_exc=RtspStreamError(
+                "timeout reading rtsp://u:snap-pw-secret@192.168.1.25:554/stream2"
+            ),
+        )
+
+    monkeypatch.setattr("anti_bird.cli._build_rtsp_source", _raise_builder)
+    raised = CliRunner().invoke(
+        app, ["snapshot", "--config", str(cfg_file), "--output", str(out_path)]
+    )
+    assert raised.exit_code == 1
+    assert "snap-pw-secret" not in raised.output
+    assert "rtsp://***:***@192.168.1.25:554/stream2" in raised.output
+    raised_records = _read_jsonl(log_path)
+    assert [r["event"] for r in raised_records] == ["stream_error"]
+    assert "snap-pw-secret" not in raised_records[0]["error"]
+    assert "rtsp://***:***@192.168.1.25:554/stream2" in raised_records[0]["error"]

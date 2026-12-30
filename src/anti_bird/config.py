@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ipaddress
+import math
 import re
 from datetime import datetime, time
 from pathlib import Path
@@ -415,6 +416,14 @@ class SnapshotConfig(_StrictModel):
     @classmethod
     def _reject_non_int_quality(cls, value: object) -> object:
         return _reject_non_int(value, "jpeg_quality must be an integer between 1 and 100.")
+
+    @model_validator(mode="after")
+    def _check_finite_scaled_limits(self) -> SnapshotConfig:
+        if not math.isfinite(self.max_age_days * 86400.0):
+            raise ValueError("max_age_days is too large (exceeds finite second range).")
+        if not math.isfinite(self.max_total_mb * 1024.0 * 1024.0):
+            raise ValueError("max_total_mb is too large (exceeds finite byte range).")
+        return self
 
 
 class ObservabilityConfig(_StrictModel):
