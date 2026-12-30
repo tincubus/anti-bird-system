@@ -867,3 +867,199 @@ def test_load_config_rejects_credentials_in_actuator_yaml_without_leaking(
     formatted = format_validation_error(exc_info.value)
     assert f"actuator.{secret_key}" in formatted
     assert secret_value not in formatted
+
+
+def test_load_config_camera_defaults_and_valid_overrides(tmp_path: Path) -> None:
+    default_cfg = load_config(_write_yaml(tmp_path / "default.yaml", _valid_raw_config()))
+    assert default_cfg.camera.host is None
+    assert default_cfg.camera.port == 554
+    assert default_cfg.camera.stream_path == "stream2"
+    assert default_cfg.camera.sample_fps == 2.0
+    assert default_cfg.camera.reconnect_initial_seconds == 1.0
+    assert default_cfg.camera.reconnect_max_seconds == 30.0
+    assert default_cfg.camera.stale_frame_timeout_seconds == 10.0
+
+    raw = _valid_raw_config()
+    raw["camera"] = {
+        "host": "  192.168.1.25  ",
+        "port": 8554,
+        "stream_path": "  /live/stream2  ",
+        "sample_fps": 1.5,
+        "reconnect_initial_seconds": 0.5,
+        "reconnect_max_seconds": 15.0,
+        "stale_frame_timeout_seconds": 8.0,
+    }
+    configured = load_config(_write_yaml(tmp_path / "camera.yaml", raw))
+    assert configured.camera.host == "192.168.1.25"
+    assert configured.camera.port == 8554
+    assert configured.camera.stream_path == "live/stream2"
+    assert configured.camera.sample_fps == 1.5
+    assert configured.camera.reconnect_initial_seconds == 0.5
+    assert configured.camera.reconnect_max_seconds == 15.0
+    assert configured.camera.stale_frame_timeout_seconds == 8.0
+
+
+@pytest.mark.parametrize(
+    "bad_host",
+    [
+        "",
+        "   ",
+        "rtsp://192.168.1.25",
+        "rtsp://user:supersecret@192.168.1.25/stream2",
+        "user:supersecret@192.168.1.25",
+        "192.168.1.25/stream2",
+        "192.168.1.25?password=supersecret",
+        "192.168.1.25#supersecret",
+        "192.168.1.25 extra",
+        12345,
+        True,
+    ],
+)
+def test_load_config_rejects_invalid_camera_host_without_leaking(
+    tmp_path: Path, bad_host: object
+) -> None:
+    raw = _valid_raw_config()
+    raw["camera"] = {"host": bad_host}
+    config_file = _write_yaml(tmp_path / "bad_cam_host.yaml", raw)
+
+    with pytest.raises(ValidationError) as exc_info:
+        load_config(config_file)
+
+    formatted = format_validation_error(exc_info.value)
+    assert "camera.host" in formatted
+    assert "supersecret" not in formatted
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("port", 0),
+        ("port", 65536),
+        ("port", -554),
+        ("port", True),
+        ("port", False),
+        ("port", 554.5),
+        ("stream_path", ""),
+        ("stream_path", "   "),
+        ("stream_path", "/"),
+        ("stream_path", "///"),
+        ("stream_path", "rtsp://192.168.1.25/stream2"),
+        ("stream_path", "stream2?password=supersecret"),
+        ("stream_path", "stream2#supersecret"),
+        ("stream_path", "user:supersecret@stream2"),
+        ("stream_path", "stream 2"),
+        ("stream_path", 123),
+        ("sample_fps", 0.0),
+        ("sample_fps", -1.0),
+        ("sample_fps", float("inf")),
+        ("sample_fps", float("nan")),
+        ("sample_fps", True),
+        ("reconnect_initial_seconds", 0.0),
+        ("reconnect_initial_seconds", -1.0),
+        ("reconnect_initial_seconds", float("inf")),
+        ("reconnect_initial_seconds", float("nan")),
+        ("reconnect_initial_seconds", False),
+        ("reconnect_max_seconds", 0.0),
+        ("reconnect_max_seconds", -1.0),
+        ("reconnect_max_seconds", float("inf")),
+        ("reconnect_max_seconds", float("nan")),
+        ("reconnect_max_seconds", True),
+        ("stale_frame_timeout_seconds", 0.0),
+        ("stale_frame_timeout_seconds", -1.0),
+        ("stale_frame_timeout_seconds", float("inf")),
+        ("stale_frame_timeout_seconds", float("nan")),
+        ("stale_frame_timeout_seconds", True),
+    ],
+)
+def test_load_config_rejects_invalid_camera_fields_without_leaking(
+    tmp_path: Path, field: str, value: Any
+) -> None:
+    raw = _valid_raw_config()
+    raw["camera"] = {field: value}
+    config_file = _write_yaml(tmp_path / "bad_cam.yaml", raw)
+
+    with pytest.raises(ValidationError) as exc_info:
+        load_config(config_file)
+
+    formatted = format_validation_error(exc_info.value)
+    assert f"camera.{field}" in formatted
+    assert "supersecret" not in formatted
+
+
+def test_load_config_rejects_inverted_camera_reconnect_bounds(tmp_path: Path) -> None:
+    raw = _valid_raw_config()
+    raw["camera"] = {"reconnect_initial_seconds": 10.0, "reconnect_max_seconds": 5.0}
+    config_file = _write_yaml(tmp_path / "bad_backoff.yaml", raw)
+
+    with pytest.raises(ValidationError, match="reconnect_max_seconds"):
+        load_config(config_file)
+
+
+@pytest.mark.parametrize(
+    "secret_key",
+    ["rtsp_url", "rtsp_username", "rtsp_password", "username", "password"],
+)
+def test_load_config_rejects_credentials_in_camera_yaml_without_leaking(
+    tmp_path: Path, secret_key: str
+) -> None:
+    secret_value = "yaml-rtsp-secret-xyz"
+    raw = _valid_raw_config()
+    raw["camera"] = {"host": "192.168.1.25", secret_key: secret_value}
+    config_file = _write_yaml(tmp_path / "cam_secret.yaml", raw)
+
+    with pytest.raises(ValidationError) as exc_info:
+        load_config(config_file)
+
+    formatted = format_validation_error(exc_info.value)
+    assert f"camera.{secret_key}" in formatted
+    assert secret_value not in formatted
+
+
+@pytest.mark.parametrize(
+    "bad_host",
+    [
+        "192.168.1.25:554",
+        "user:secret",
+        "[::1]:554",
+        "[bad:host]",
+        "fe80::1%eth0:secret",
+        "fe80::1%eth0;pw=secret",
+        "fe80::1%eth0",
+        "192.168.1.25;pw=secret",
+        "192.168.1.25\\secret",
+    ],
+)
+def test_load_config_rejects_non_ipv6_colon_hosts_without_leaking(
+    tmp_path: Path, bad_host: str
+) -> None:
+    for section, field in (("camera", "host"), ("actuator", "tapo_host")):
+        raw = _valid_raw_config()
+        raw[section] = {field: bad_host}
+        config_file = _write_yaml(tmp_path / f"bad_{section}.yaml", raw)
+
+        with pytest.raises(ValidationError) as exc_info:
+            load_config(config_file)
+
+        formatted = format_validation_error(exc_info.value)
+        assert f"{section}.{field}" in formatted
+        assert "secret" not in formatted
+
+
+@pytest.mark.parametrize(
+    ("raw_host", "expected"),
+    [
+        ("::1", "::1"),
+        ("fe80::1", "fe80::1"),
+        ("[2001:db8::5]", "2001:db8::5"),
+    ],
+)
+def test_load_config_accepts_and_normalizes_ipv6_hosts(
+    tmp_path: Path, raw_host: str, expected: str
+) -> None:
+    raw = _valid_raw_config()
+    raw["camera"] = {"host": raw_host}
+    raw["actuator"] = {"tapo_host": raw_host}
+    config = load_config(_write_yaml(tmp_path / "ipv6.yaml", raw))
+
+    assert config.camera.host == expected
+    assert config.actuator.tapo_host == expected

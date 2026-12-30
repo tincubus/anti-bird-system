@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import re
 from datetime import datetime, time
 from pathlib import Path
@@ -138,6 +139,12 @@ def _reject_bool_numeric(value: object) -> object:
     return value
 
 
+def _reject_non_int(value: object, message: str) -> object:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(message)
+    return value
+
+
 class DetectorConfig(_StrictModel):
     """ONNX YOLO detector model, threshold, and class mapping configuration."""
 
@@ -168,9 +175,7 @@ class DetectorConfig(_StrictModel):
     @field_validator("input_size", mode="before")
     @classmethod
     def _reject_non_int_input_size(cls, value: object) -> object:
-        if isinstance(value, bool) or not isinstance(value, int):
-            raise ValueError("input_size must be a positive integer.")
-        return value
+        return _reject_non_int(value, "input_size must be a positive integer.")
 
     @field_validator("confidence_threshold", "iou_threshold", mode="before")
     @classmethod
@@ -257,6 +262,103 @@ class MotionGateConfig(_StrictModel):
         return value
 
 
+def _validate_host(value: object, field_name: str) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(f"{field_name} must be a hostname or IP address string.")
+    stripped = value.strip()
+    if not stripped:
+        raise ValueError(f"{field_name} must not be blank.")
+    if (
+        "://" in stripped
+        or any(ch in stripped for ch in "@/?#%;\\\x00")
+        or any(ch.isspace() for ch in stripped)
+    ):
+        raise ValueError(
+            f"{field_name} must be a bare IP address or hostname without credentials, "
+            "URL scheme, or path."
+        )
+    if "[" in stripped or "]" in stripped:
+        if not (stripped.startswith("[") and stripped.endswith("]")):
+            raise ValueError(f"{field_name} contains invalid bracket notation.")
+        inner = stripped[1:-1]
+        try:
+            ipaddress.IPv6Address(inner)
+        except ValueError:
+            raise ValueError(
+                f"{field_name} must be a valid bare hostname, IPv4, or IPv6 address."
+            ) from None
+        return inner
+    if ":" in stripped:
+        try:
+            ipaddress.IPv6Address(stripped)
+        except ValueError:
+            raise ValueError(
+                f"{field_name} must be a valid bare hostname, IPv4, or IPv6 address "
+                "(without port or credentials)."
+            ) from None
+    return stripped
+
+
+class CameraConfig(_StrictModel):
+    """RTSP camera ingest configuration (non-secret settings only)."""
+
+    host: str | None = None
+    port: int = Field(default=554, ge=1, le=65535)
+    stream_path: str = "stream2"
+    sample_fps: float = Field(default=2.0, gt=0.0, allow_inf_nan=False)
+    reconnect_initial_seconds: float = Field(default=1.0, gt=0.0, allow_inf_nan=False)
+    reconnect_max_seconds: float = Field(default=30.0, gt=0.0, allow_inf_nan=False)
+    stale_frame_timeout_seconds: float = Field(default=10.0, gt=0.0, allow_inf_nan=False)
+
+    @field_validator("host", mode="before")
+    @classmethod
+    def _validate_camera_host(cls, value: object) -> str | None:
+        return _validate_host(value, "host")
+
+    @field_validator("port", mode="before")
+    @classmethod
+    def _reject_non_int_port(cls, value: object) -> object:
+        return _reject_non_int(value, "port must be an integer between 1 and 65535.")
+
+    @field_validator("stream_path", mode="before")
+    @classmethod
+    def _validate_stream_path(cls, value: object) -> str:
+        if not isinstance(value, str):
+            raise ValueError("stream_path must be a non-empty path string.")
+        cleaned = value.strip().lstrip("/")
+        if not cleaned:
+            raise ValueError("stream_path must not be blank.")
+        if (
+            "://" in cleaned
+            or any(ch in cleaned for ch in "?#@")
+            or any(ch.isspace() for ch in cleaned)
+        ):
+            raise ValueError(
+                "stream_path must not contain URL schemes, credentials, query strings, "
+                "fragments, or whitespace."
+            )
+        return cleaned
+
+    @field_validator(
+        "sample_fps",
+        "reconnect_initial_seconds",
+        "reconnect_max_seconds",
+        "stale_frame_timeout_seconds",
+        mode="before",
+    )
+    @classmethod
+    def _reject_bool_float_fields(cls, value: object) -> object:
+        return _reject_bool_numeric(value)
+
+    @model_validator(mode="after")
+    def _check_reconnect_bounds(self) -> CameraConfig:
+        if self.reconnect_max_seconds < self.reconnect_initial_seconds:
+            raise ValueError("reconnect_max_seconds must be >= reconnect_initial_seconds.")
+        return self
+
+
 class ActuatorConfig(_StrictModel):
     """Local-LAN Deterrent actuator configuration (non-secret settings only)."""
 
@@ -267,23 +369,7 @@ class ActuatorConfig(_StrictModel):
     @field_validator("tapo_host", mode="before")
     @classmethod
     def _validate_tapo_host(cls, value: object) -> str | None:
-        if value is None:
-            return None
-        if not isinstance(value, str):
-            raise ValueError("tapo_host must be a hostname or IP address string.")
-        stripped = value.strip()
-        if not stripped:
-            raise ValueError("tapo_host must not be blank.")
-        if (
-            "://" in stripped
-            or any(ch in stripped for ch in "@/?#")
-            or any(ch.isspace() for ch in stripped)
-        ):
-            raise ValueError(
-                "tapo_host must be a bare IP address or hostname without credentials, "
-                "URL scheme, or path."
-            )
-        return stripped
+        return _validate_host(value, "tapo_host")
 
     @field_validator("min_segment_seconds", "hard_max_on_seconds", mode="before")
     @classmethod
@@ -306,6 +392,7 @@ class AppConfig(_StrictModel):
     cooldown_seconds: float = Field(ge=0.0, allow_inf_nan=False)
     max_activations_per_hour: int = Field(ge=1)
     pulse: PulseConfig
+    camera: CameraConfig = Field(default_factory=CameraConfig)
     detector: DetectorConfig = Field(default_factory=DetectorConfig)
     safety_veto: SafetyVetoConfig = Field(default_factory=SafetyVetoConfig)
     motion_gate: MotionGateConfig = Field(default_factory=MotionGateConfig)
