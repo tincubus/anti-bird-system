@@ -250,7 +250,8 @@ def _write_directory_dataset_streaming(
         if os.path.lexists(output_path):
             _commit_into_existing_empty_dir(staging_dir, output_path)
         else:
-            os.chmod(staging_dir, 0o777 & ~umask)
+            special_bits = staging_dir.stat().st_mode & 0o7000
+            os.chmod(staging_dir, special_bits | (0o777 & ~umask))
             os.replace(staging_dir, output_path)
         committed = True
     finally:
@@ -434,7 +435,12 @@ def export_dataset(
 ) -> DatasetExportReport:
     """Export harvested Training Samples as an Ultralytics YOLO directory or .tar.gz archive."""
     _validate_parameters(val_ratio=val_ratio, seed=seed, curated_only=curated_only)
-    resolved_output, archive_mode = _validate_and_resolve_output_path(output_path)
+    try:
+        resolved_output, archive_mode = _validate_and_resolve_output_path(output_path)
+    except DatasetExportError:
+        raise
+    except (OSError, RuntimeError) as exc:
+        raise DatasetExportError(redact_path_text(str(exc))) from None
 
     samples_dir = config.training_samples.directory
     if not os.path.lexists(samples_dir):
@@ -488,12 +494,19 @@ def export_dataset(
         data_yaml_bytes=_build_data_yaml_bytes(configured_classes),
     )
 
-    if archive_mode:
-        class_counts, hard_negative_count = _write_archive_dataset_streaming(resolved_output, plan)
-    else:
-        class_counts, hard_negative_count = _write_directory_dataset_streaming(
-            resolved_output, plan
-        )
+    try:
+        if archive_mode:
+            class_counts, hard_negative_count = _write_archive_dataset_streaming(
+                resolved_output, plan
+            )
+        else:
+            class_counts, hard_negative_count = _write_directory_dataset_streaming(
+                resolved_output, plan
+            )
+    except DatasetExportError:
+        raise
+    except (OSError, RuntimeError) as exc:
+        raise DatasetExportError(redact_path_text(str(exc))) from None
 
     curated_count = sum(1 for rec in records_by_id.values() if rec.status in _CURATED_STATUSES)
     missing_veto_classes = tuple(

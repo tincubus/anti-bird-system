@@ -962,6 +962,16 @@ def test_export_dataset_respects_restrictive_umask_and_rejects_corrupt_files(
         export_dataset(config, empty_dest)
     assert list(empty_dest.iterdir()) == []
     assert not list(tmp_path.glob(".tmp_export_*"))
+
+    def _oserror_with_secret(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
+        raise OSError("failed on https://alice:hunter2@example.com/export.tar.gz")
+
+    monkeypatch.setattr(os, "replace", _oserror_with_secret)
+    with pytest.raises(DatasetExportError) as exc_info:
+        export_dataset(config, tmp_path / "wrapped_oserror")
+    assert "hunter2" not in str(exc_info.value)
+    assert "***:***" in str(exc_info.value)
+    assert not list(tmp_path.glob(".tmp_export_*"))
     monkeypatch.undo()
 
     # Over-length integer class_id (>4300 digits) raises DatasetExportError cleanly.
