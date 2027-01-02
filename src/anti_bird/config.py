@@ -431,6 +431,13 @@ class ActuatorConfig(_StrictModel):
         return self
 
 
+def _validate_retention_limits(max_age_days: float, max_total_mb: float) -> None:
+    if not math.isfinite(max_age_days * 86400.0):
+        raise ValueError("max_age_days is too large (exceeds finite second range).")
+    if not math.isfinite(max_total_mb * 1024.0 * 1024.0):
+        raise ValueError("max_total_mb is too large (exceeds finite byte range).")
+
+
 class SnapshotConfig(_StrictModel):
     """Opt-in local annotated JPEG snapshot retention settings (disabled by default)."""
 
@@ -457,10 +464,48 @@ class SnapshotConfig(_StrictModel):
 
     @model_validator(mode="after")
     def _check_finite_scaled_limits(self) -> SnapshotConfig:
-        if not math.isfinite(self.max_age_days * 86400.0):
-            raise ValueError("max_age_days is too large (exceeds finite second range).")
-        if not math.isfinite(self.max_total_mb * 1024.0 * 1024.0):
-            raise ValueError("max_total_mb is too large (exceeds finite byte range).")
+        _validate_retention_limits(self.max_age_days, self.max_total_mb)
+        return self
+
+
+class TrainingSampleConfig(_StrictModel):
+    """Opt-in local Training Sample harvesting and retention settings (disabled by default)."""
+
+    enabled: bool = False
+    directory: Path = Field(default_factory=lambda: Path("training_samples"))
+    max_age_days: float = Field(default=30.0, gt=0.0, allow_inf_nan=False)
+    max_total_mb: float = Field(default=500.0, gt=0.0, allow_inf_nan=False)
+    jpeg_quality: int = Field(default=92, ge=1, le=100)
+    uncertain_min_confidence: float | None = Field(
+        default=None, ge=0.0, le=1.0, allow_inf_nan=False
+    )
+    uncertain_cooldown_seconds: float = Field(default=30.0, ge=0.0, allow_inf_nan=False)
+
+    @field_validator("directory", mode="before")
+    @classmethod
+    def _validate_directory(cls, value: object) -> Path:
+        return _validate_non_blank_path(value, "directory")
+
+    @field_validator("max_age_days", "max_total_mb", "uncertain_cooldown_seconds", mode="before")
+    @classmethod
+    def _reject_bool_limits(cls, value: object) -> object:
+        return _reject_bool_numeric(value)
+
+    @field_validator("uncertain_min_confidence", mode="before")
+    @classmethod
+    def _reject_bool_uncertain_floor(cls, value: object) -> object:
+        if value is None:
+            return None
+        return _reject_bool_numeric(value)
+
+    @field_validator("jpeg_quality", mode="before")
+    @classmethod
+    def _reject_non_int_quality(cls, value: object) -> object:
+        return _reject_non_int(value, "jpeg_quality must be an integer between 1 and 100.")
+
+    @model_validator(mode="after")
+    def _check_finite_scaled_limits(self) -> TrainingSampleConfig:
+        _validate_retention_limits(self.max_age_days, self.max_total_mb)
         return self
 
 
@@ -503,6 +548,7 @@ class AppConfig(_StrictModel):
     motion_gate: MotionGateConfig = Field(default_factory=MotionGateConfig)
     actuator: ActuatorConfig = Field(default_factory=ActuatorConfig)
     observability: ObservabilityConfig = Field(default_factory=ObservabilityConfig)
+    training_samples: TrainingSampleConfig = Field(default_factory=TrainingSampleConfig)
     zone_override_path: Path = Field(default_factory=lambda: Path("zone_override.yaml"))
 
     @field_validator("zone_override_path", mode="before")
@@ -536,6 +582,15 @@ class AppConfig(_StrictModel):
                     "detector.bird_labels must include at least one label from "
                     "detector.bird_class_ids when detector.model_path is set."
                 )
+        uncertain_floor = self.training_samples.uncertain_min_confidence
+        if (
+            uncertain_floor is not None
+            and not (0.0 <= uncertain_floor < self.detector.confidence_threshold)
+        ):
+            raise ValueError(
+                "training_samples.uncertain_min_confidence must satisfy "
+                "0.0 <= uncertain_min_confidence < detector.confidence_threshold."
+            )
         return self
 
     def with_veto_disabled(self) -> AppConfig:
@@ -587,6 +642,11 @@ def _load_base_config(path: Path) -> AppConfig:
             "snapshots": config.observability.snapshots.model_copy(
                 update={"directory": resolved_snap_dir}
             ),
+        }
+    )
+    updates["training_samples"] = config.training_samples.model_copy(
+        update={
+            "directory": _resolve_config_path(config.training_samples.directory, base_dir)
         }
     )
     updates["zone_override_path"] = _resolve_override_path(config.zone_override_path, base_dir)

@@ -1184,3 +1184,98 @@ def test_load_config_rejects_invalid_zone_override_path(
 
     assert "zone_override_path" in format_validation_error(exc_info.value)
 
+
+def test_training_samples_config_defaults_and_path_resolution(tmp_path: Path) -> None:
+    cfg_file = _write_yaml(tmp_path / "config.yaml", _valid_raw_config())
+    cfg = load_config(cfg_file)
+
+    assert cfg.training_samples.enabled is False
+    assert cfg.training_samples.directory == (tmp_path / "training_samples").resolve()
+    assert cfg.training_samples.max_age_days == 30.0
+    assert cfg.training_samples.max_total_mb == 500.0
+    assert cfg.training_samples.jpeg_quality == 92
+    assert cfg.training_samples.uncertain_min_confidence is None
+    assert cfg.training_samples.uncertain_cooldown_seconds == 30.0
+
+
+def test_training_samples_config_accepts_valid_custom_settings(tmp_path: Path) -> None:
+    raw = _valid_raw_config()
+    raw["detector"] = {"confidence_threshold": 0.4}
+    raw["training_samples"] = {
+        "enabled": True,
+        "directory": "data/samples",
+        "max_age_days": 14.5,
+        "max_total_mb": 250.0,
+        "jpeg_quality": 95,
+        "uncertain_min_confidence": 0.15,
+        "uncertain_cooldown_seconds": 0.0,
+    }
+    cfg = load_config(_write_yaml(tmp_path / "config.yaml", raw))
+
+    assert cfg.training_samples.enabled is True
+    assert cfg.training_samples.directory == (tmp_path / "data" / "samples").resolve()
+    assert cfg.training_samples.max_age_days == 14.5
+    assert cfg.training_samples.max_total_mb == 250.0
+    assert cfg.training_samples.jpeg_quality == 95
+    assert cfg.training_samples.uncertain_min_confidence == 0.15
+    assert cfg.training_samples.uncertain_cooldown_seconds == 0.0
+
+
+@pytest.mark.parametrize(
+    ("field", "bad_value"),
+    [
+        ("directory", ""),
+        ("directory", "   "),
+        ("directory", None),
+        ("directory", True),
+        ("max_age_days", 0.0),
+        ("max_age_days", -1.0),
+        ("max_age_days", float("nan")),
+        ("max_age_days", float("inf")),
+        ("max_age_days", 1e308),
+        ("max_age_days", True),
+        ("max_total_mb", 0.0),
+        ("max_total_mb", -5.0),
+        ("max_total_mb", float("nan")),
+        ("max_total_mb", float("inf")),
+        ("max_total_mb", 1e308),
+        ("max_total_mb", False),
+        ("jpeg_quality", 0),
+        ("jpeg_quality", 101),
+        ("jpeg_quality", True),
+        ("jpeg_quality", 92.5),
+        ("uncertain_min_confidence", -0.01),
+        ("uncertain_min_confidence", 1.01),
+        ("uncertain_min_confidence", float("nan")),
+        ("uncertain_min_confidence", float("inf")),
+        ("uncertain_min_confidence", True),
+        ("uncertain_min_confidence", 0.25),  # equal to default detector.confidence_threshold
+        ("uncertain_min_confidence", 0.5),  # above default detector.confidence_threshold
+        ("uncertain_cooldown_seconds", -0.1),
+        ("uncertain_cooldown_seconds", float("nan")),
+        ("uncertain_cooldown_seconds", float("inf")),
+        ("uncertain_cooldown_seconds", False),
+    ],
+)
+def test_training_samples_config_rejects_invalid_values(
+    tmp_path: Path, field: str, bad_value: Any
+) -> None:
+    raw = _valid_raw_config()
+    raw["training_samples"] = {field: bad_value}
+    cfg_file = _write_yaml(tmp_path / "config.yaml", raw)
+
+    with pytest.raises(ValidationError) as exc_info:
+        load_config(cfg_file)
+    assert field in format_validation_error(exc_info.value)
+
+
+def test_training_samples_config_forbids_unknown_fields(tmp_path: Path) -> None:
+    raw = _valid_raw_config()
+    raw["training_samples"] = {"upload_token": "supersecret"}
+    cfg_file = _write_yaml(tmp_path / "config.yaml", raw)
+
+    with pytest.raises(ValidationError) as exc_info:
+        load_config(cfg_file)
+    message = format_validation_error(exc_info.value)
+    assert "upload_token" in message
+    assert "supersecret" not in message

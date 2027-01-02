@@ -824,3 +824,101 @@ def test_onnx_detector_does_not_leak_raw_ort_exception_text_on_load_or_inference
     assert "ONNXRuntimeError" not in str(run_exc.value)
     assert "idx" not in str(run_exc.value).lower()
     assert "99" not in str(run_exc.value)
+
+
+def test_onnx_detector_detect_with_uncertain_splits_and_suppresses_duplicates(
+    tmp_path: Path,
+) -> None:
+    # Anchors for 640x640 input, class 0 = bird, class 1 = person, threshold = 0.5, floor = 0.15
+    raw_out = np.zeros((1, 6, 6), dtype=np.float32)
+    # 0: confident bird at (100, 100)
+    raw_out[0, :, 0] = [100.0, 100.0, 40.0, 40.0, 0.85, 0.0]
+    # 1: duplicate lower-score bird overlapping anchor 0 -> MUST be suppressed by NMS
+    raw_out[0, :, 1] = [102.0, 100.0, 40.0, 40.0, 0.30, 0.0]
+    # 2: uncertain bird far from anchor 0 -> kept in uncertain
+    raw_out[0, :, 2] = [300.0, 300.0, 40.0, 40.0, 0.25, 0.0]
+    # 3: duplicate lower-score uncertain bird overlapping anchor 2 -> suppressed by NMS
+    raw_out[0, :, 3] = [301.0, 300.0, 40.0, 40.0, 0.18, 0.0]
+    # 4: uncertain person near anchor 0 (different label -> NOT suppressed by bird!)
+    raw_out[0, :, 4] = [100.0, 100.0, 40.0, 40.0, 0.0, 0.20]
+    # 5: below-floor bird -> dropped
+    raw_out[0, :, 5] = [500.0, 500.0, 40.0, 40.0, 0.14, 0.0]
+
+    model_path = write_constant_yolo_model(tmp_path / "uncertain.onnx", raw_out, input_size=640)
+    detector = OnnxYoloDetector(
+        DetectorConfig(
+            model_path=model_path,
+            input_size=640,
+            confidence_threshold=0.5,
+            iou_threshold=0.45,
+            bird_class_ids={0: "bird"},
+            veto_class_ids={1: "person"},
+        )
+    )
+    frame = _make_frame(np.zeros((640, 640, 3), dtype=np.uint8))
+
+    baseline_primary = detector.detect(frame)
+    primary, uncertain = detector.detect_with_uncertain(frame, uncertain_min_confidence=0.15)
+
+    assert primary == baseline_primary
+    assert [(d.label, round(d.confidence, 4)) for d in primary] == [("bird", 0.85)]
+    assert [(d.label, round(d.confidence, 4)) for d in uncertain] == [
+        ("bird", 0.25),
+        ("person", 0.20),
+    ]
+
+
+@pytest.mark.parametrize(
+    "bad_floor",
+    [-0.01, 0.5, 0.8, 1.0, float("nan"), float("inf"), True, False],
+)
+def test_onnx_detector_detect_with_uncertain_rejects_invalid_floor(
+    tmp_path: Path,
+    bad_floor: float | bool,
+) -> None:
+    raw_out = np.zeros((1, 6, 1), dtype=np.float32)
+    model_path = write_constant_yolo_model(tmp_path / "bad_floor.onnx", raw_out, input_size=64)
+    detector = OnnxYoloDetector(
+        DetectorConfig(
+            model_path=model_path,
+            input_size=64,
+            confidence_threshold=0.5,
+            bird_class_ids={0: "bird"},
+            veto_class_ids={1: "person"},
+        )
+    )
+    frame = _make_frame(np.zeros((64, 64, 3), dtype=np.uint8))
+
+    with pytest.raises(ValueError, match="uncertain_min_confidence"):
+        detector.detect_with_uncertain(frame, uncertain_min_confidence=bad_floor)
+
+
+@pytest.mark.parametrize("threshold", [0.35, 0.7, 0.9])
+def test_onnx_detector_detect_with_uncertain_matches_detect_on_float32_boundaries(
+    tmp_path: Path,
+    threshold: float,
+) -> None:
+    raw_out = np.zeros((1, 6, 1), dtype=np.float32)
+    raw_out[0, :, 0] = [32.0, 32.0, 20.0, 20.0, threshold, 0.0]
+    model_path = write_constant_yolo_model(
+        tmp_path / f"boundary_{threshold}.onnx",
+        raw_out,
+        input_size=64,
+    )
+    detector = OnnxYoloDetector(
+        DetectorConfig(
+            model_path=model_path,
+            input_size=64,
+            confidence_threshold=threshold,
+            bird_class_ids={0: "bird"},
+            veto_class_ids={1: "person"},
+        )
+    )
+    frame = _make_frame(np.zeros((64, 64, 3), dtype=np.uint8))
+
+    baseline_primary = detector.detect(frame)
+    primary, uncertain = detector.detect_with_uncertain(frame, uncertain_min_confidence=0.1)
+
+    assert len(baseline_primary) == 1
+    assert primary == baseline_primary
+    assert uncertain == ()

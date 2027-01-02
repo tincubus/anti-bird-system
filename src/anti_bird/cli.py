@@ -40,6 +40,7 @@ from anti_bird.secrets import (
     load_tapo_credentials,
     redact_urls_in_text,
 )
+from anti_bird.training_samples import TrainingSampleStore
 
 app = typer.Typer(
     name="anti-bird",
@@ -130,6 +131,21 @@ def _format_snapshot_status(config: AppConfig) -> str:
     if config.observability.snapshots.enabled:
         return f"enabled ({config.observability.snapshots.directory})"
     return "disabled (RAM-only)"
+
+
+def _build_training_sample_store(config: AppConfig, clock: Clock) -> TrainingSampleStore:
+    """Build the opt-in local TrainingSampleStore configured for this run."""
+    return TrainingSampleStore(
+        config=config.training_samples,
+        detector_config=config.detector,
+        clock=clock,
+    )
+
+
+def _format_training_sample_status(config: AppConfig) -> str:
+    if config.training_samples.enabled:
+        return f"enabled ({config.training_samples.directory})"
+    return "disabled"
 
 
 def _safe_emit_error(event_sink: JsonlEventSink, kind: EventKind, message: str) -> None:
@@ -274,6 +290,7 @@ def replay(
     actuator = DryRunActuator()
     event_sink = _build_event_sink(app_config, clock)
     snapshot_store = _build_snapshot_store(app_config, clock)
+    training_sample_store = _build_training_sample_store(app_config, clock)
     pipeline = DetectionPipeline(
         config=app_config,
         frame_source=_ClockSyncedFrameSource(media_source, clock),
@@ -282,6 +299,7 @@ def replay(
         clock=clock,
         event_sink=event_sink,
         snapshot_store=snapshot_store,
+        training_sample_store=training_sample_store,
     )
     try:
         summary = pipeline.run()
@@ -297,6 +315,7 @@ def replay(
     typer.echo(f"Safety Veto: {veto_status}")
     typer.echo(f"Event log: {app_config.observability.log_path}")
     typer.echo(f"Snapshots: {_format_snapshot_status(app_config)}")
+    typer.echo(f"Training samples: {_format_training_sample_status(app_config)}")
     typer.echo(f"Frames processed: {summary.frames_processed}")
     typer.echo(f"Pulses fired: {summary.pulses_fired}")
     _print_decision_breakdown(summary.decision_counts)
@@ -430,6 +449,7 @@ def run(
         else f"tapo ({app_config.actuator.tapo_host})"
     )
     snapshot_status = _format_snapshot_status(app_config)
+    training_sample_status = _format_training_sample_status(app_config)
 
     stop_event = threading.Event()
     received_signal: int | None = None
@@ -443,6 +463,7 @@ def run(
     clock = _SystemClock()
     event_sink = _build_event_sink(app_config, clock)
     snapshot_store = _build_snapshot_store(app_config, clock)
+    training_sample_store = _build_training_sample_store(app_config, clock)
     on_stream_error = _make_stream_error_handler(emit_stderr, event_sink)
 
     def _handle_stop(signum: int, _frame: Any) -> None:
@@ -474,12 +495,14 @@ def run(
             clock=clock,
             event_sink=event_sink,
             snapshot_store=snapshot_store,
+            training_sample_store=training_sample_store,
         )
         typer.echo(f"Starting live pipeline on {endpoint.redacted_url}")
         typer.echo(f"Actuator mode: {actuator_mode}")
         typer.echo(f"Safety Veto: {veto_status}")
         typer.echo(f"Event log: {app_config.observability.log_path}")
         typer.echo(f"Snapshots: {snapshot_status}")
+        typer.echo(f"Training samples: {training_sample_status}")
 
         pipeline_started = True
         summary = pipeline.run()
@@ -527,6 +550,7 @@ def run(
     typer.echo(f"Safety Veto: {veto_status}")
     typer.echo(f"Event log: {app_config.observability.log_path}")
     typer.echo(f"Snapshots: {snapshot_status}")
+    typer.echo(f"Training samples: {training_sample_status}")
     if received_signal is not None:
         typer.echo(f"Shutdown reason: {signal.Signals(received_signal).name}")
     if interrupted_by_signal or summary is None:

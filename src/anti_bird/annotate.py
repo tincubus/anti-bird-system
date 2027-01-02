@@ -21,7 +21,8 @@ _FONT_SCALE = 0.5
 _FONT_THICKNESS = 1
 
 
-def _to_bgr_copy(image: NDArray[np.uint8]) -> NDArray[np.uint8]:
+def to_bgr_copy(image: NDArray[np.uint8]) -> NDArray[np.uint8]:
+    """Return a clean 3-channel uint8 BGR copy without mutating image."""
     if not isinstance(image, np.ndarray) or image.size == 0:
         raise ValueError("Frame image must not be empty.")
     if image.dtype != np.uint8:
@@ -88,7 +89,7 @@ def annotate_frame(
     detections: Sequence[Detection] = (),
 ) -> NDArray[np.uint8]:
     """Return a BGR copy overlaid with the Protected Zone polygon and optional detections."""
-    canvas = _to_bgr_copy(image)
+    canvas = to_bgr_copy(image)
     height, width = canvas.shape[:2]
     pixel_zone = zone.to_pixel_polygon(width, height)
 
