@@ -1664,3 +1664,66 @@ def test_hot_reload_does_not_hold_state_lock_across_detector() -> None:
     # Frame 0's detection in (75, 75) was evaluated against the newly reloaded zone!
     assert summary.pulses_fired == 1
 
+
+def test_hot_reload_during_snapshot_emit_draws_evaluated_zone(tmp_path: Path) -> None:
+    from collections.abc import Sequence
+
+    from anti_bird.observability import EventKind
+
+    base = datetime(2026, 12, 29, 10, 0, 0)
+    clock = VirtualClock(start_wall=base, start_monotonic=0.0)
+    old_zone = ((0.0, 0.0), (49.0, 0.0), (49.0, 49.0), (0.0, 49.0))
+    new_zone = Polygon(
+        vertices=(
+            Point(x=0.5, y=0.5),
+            Point(x=1.0, y=0.5),
+            Point(x=1.0, y=1.0),
+            Point(x=0.5, y=1.0),
+        ),
+        normalized=True,
+    )
+    snap_dir = tmp_path / "snaps"
+    pipeline_holder: list[DetectionPipeline] = []
+
+    class _ReloadingSnapshotStore(SnapshotStore):
+        def save_annotated(
+            self,
+            frame: Frame,
+            event: EventKind,
+            detections: Sequence[Detection],
+            *,
+            zone: Polygon | None = None,
+        ) -> Path | None:
+            # Hot-reload happens after policy.evaluate() but before annotation renders.
+            pipeline_holder[0].update_protected_zone(new_zone)
+            return super().save_annotated(frame, event, detections, zone=zone)
+
+    store = _ReloadingSnapshotStore(
+        config=SnapshotConfig(enabled=True, directory=snap_dir),
+        zone=_make_config(vertices=old_zone).protected_zone.to_polygon(),
+        clock=clock,
+    )
+    pipeline = DetectionPipeline(
+        config=_make_config(vertices=old_zone, min_detections=1),
+        frame_source=FakeFrameSource(
+            clock, [(base, 0.0)], images=[np.zeros((100, 100, 3), dtype=np.uint8)]
+        ),
+        detector=ScriptedDetector({0: (_detection_at(25.0, 25.0),)}),
+        actuator=DryRunActuator(),
+        clock=clock,
+        snapshot_store=store,
+    )
+    pipeline_holder.append(pipeline)
+
+    summary = pipeline.run()
+    assert summary.pulses_fired == 1
+
+    saved = sorted(snap_dir.glob("*.jpg"))
+    assert len(saved) == 1
+    img = cv2.imread(str(saved[0]))
+    assert img is not None
+    # Snapshot must draw old_zone (top edge y=0, x=25), NOT new_zone (bottom-right edge y=50, x=75).
+    assert np.any(img[0, 25] != 0)
+    assert np.all(img[50, 75] < 10)
+
+

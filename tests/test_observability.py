@@ -887,8 +887,10 @@ def test_pipeline_snapshot_failure_logs_error_and_continues_fire(
             frame: Frame,
             event: EventKind,
             detections: Any,
+            *,
+            zone: Any = None,
         ) -> Path | None:
-            del frame, event, detections
+            del frame, event, detections, zone
             raise snap_exc
 
     broken_store = _FailingSnapshotStore(

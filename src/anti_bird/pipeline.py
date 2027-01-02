@@ -73,22 +73,28 @@ class DetectionPipeline:
         frame: Frame,
         event: EventKind,
         detections: Sequence[Detection],
+        zone: Polygon,
     ) -> tuple[str | None, str | None]:
         if self._snapshot_store is None:
             return None, None
         try:
-            saved = self._snapshot_store.save_annotated(frame, event, detections)
+            saved = self._snapshot_store.save_annotated(frame, event, detections, zone=zone)
         except (OSError, RuntimeError, ValueError) as exc:
             return None, f"Snapshot write failed ({type(exc).__name__})."
         return (str(saved) if saved is not None else None), None
 
-    def _emit_decision(self, frame: Frame, decision: PolicyDecision) -> None:
+    def _emit_decision(
+        self,
+        frame: Frame,
+        decision: PolicyDecision,
+        evaluated_zone: Polygon,
+    ) -> None:
         if self._event_sink is None and self._snapshot_store is None:
             return
         if decision.kind is DecisionKind.TRIGGERED:
             event_kind = EventKind.TRIGGER
             snapshot_path, snapshot_error = self._save_snapshot(
-                frame, event_kind, decision.bird_detections
+                frame, event_kind, decision.bird_detections, evaluated_zone
             )
         elif decision.kind is DecisionKind.SAFETY_VETO:
             event_kind = EventKind.SAFETY_VETO
@@ -96,6 +102,7 @@ class DetectionPipeline:
                 frame,
                 event_kind,
                 decision.bird_detections + decision.veto_detections,
+                evaluated_zone,
             )
         elif decision.kind is DecisionKind.HOURLY_CAP_REACHED:
             event_kind = EventKind.HOURLY_CAP_SUPPRESSED
@@ -158,8 +165,9 @@ class DetectionPipeline:
                 )
                 with self._state_lock:
                     decision = self._policy.evaluate(detections, frame_size=frame_size)
+                    evaluated_zone = self._policy.zone
                 decision_counts[decision.kind] = decision_counts.get(decision.kind, 0) + 1
-                self._emit_decision(frame, decision)
+                self._emit_decision(frame, decision, evaluated_zone)
                 if decision.kind is DecisionKind.TRIGGERED and decision.pulse is not None:
                     try:
                         self._actuator.fire(decision.pulse)

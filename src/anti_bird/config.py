@@ -30,8 +30,10 @@ class PointConfig(_StrictModel):
 
     @field_validator("x", "y", mode="before")
     @classmethod
-    def _reject_bool_coordinates(cls, value: object) -> object:
-        return _reject_bool_numeric(value)
+    def _reject_non_numeric_coordinates(cls, value: object) -> object:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError("Coordinate must be a finite non-boolean number.")
+        return value
 
     def to_point(self) -> Point:
         return Point(x=self.x, y=self.y)
@@ -58,7 +60,9 @@ class ProtectedZoneConfig(_StrictModel):
             if not (0.0 <= vertex.x <= 1.0 and 0.0 <= vertex.y <= 1.0):
                 raise ValueError("Normalized Protected Zone coordinates must be in [0, 1].")
         if self.to_polygon().area() <= _MIN_NORMALIZED_ZONE_AREA:
-            raise ValueError("Protected Zone polygon must have non-degenerate area (> 1e-9).")
+            raise ValueError(
+                "Normalized Protected Zone polygon must have non-degenerate area (> 1e-9)."
+            )
         return self
 
     def to_polygon(self) -> Polygon:

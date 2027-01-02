@@ -279,14 +279,19 @@ class SnapshotStore:
         frame: Frame,
         event: EventKind,
         detections: Sequence[Detection],
+        *,
+        zone: Polygon | None = None,
     ) -> Path | None:
         """Save an annotated JPEG and prune old snapshots; no-op returning None when disabled."""
         if not self._config.enabled:
             return None
 
-        with self._lock:
-            zone = self._zone
-        annotated = annotate_frame(frame.image, zone, detections)
+        if zone is None:
+            with self._lock:
+                active_zone = self._zone
+        else:
+            active_zone = zone
+        annotated = annotate_frame(frame.image, active_zone, detections)
         try:
             ok, encoded = cv2.imencode(
                 ".jpg",

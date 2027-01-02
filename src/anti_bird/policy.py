@@ -45,6 +45,11 @@ class TriggerPolicy:
         self._activation_timestamps: deque[float] = deque()
         self._last_activation_monotonic: float | None = None
 
+    @property
+    def zone(self) -> Polygon:
+        """Return the currently active Protected Zone polygon."""
+        return self._zone
+
     def update_zone(self, zone: Polygon) -> None:
         """Swap the Protected Zone and clear Confirmed Presence while keeping rate limits."""
         self._zone = zone

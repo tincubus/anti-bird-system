@@ -15,7 +15,7 @@ _EPSILON = 1e-9
 
 @dataclass(frozen=True)
 class Point:
-    """2D coordinate in camera frame pixel space."""
+    """2D coordinate in pixel or normalized [0, 1] space."""
 
     x: float
     y: float
@@ -79,6 +79,8 @@ class Polygon:
     normalized: bool = False
 
     def __post_init__(self) -> None:
+        if not isinstance(self.normalized, bool):
+            raise ValueError("Polygon normalized flag must be a boolean.")
         if len(self.vertices) < 3:
             raise ValueError("Protected Zone polygon must have at least 3 vertices.")
         if self.normalized:
@@ -123,7 +125,7 @@ class Polygon:
         )
 
     def contains(self, point: Point) -> bool:
-        """Return True if point is strictly inside, on an edge, or on a vertex."""
+        """Return True if point (in the same coordinate space) is inside or on the boundary."""
         inside = False
         count = len(self.vertices)
         for index in range(count):
@@ -138,7 +140,12 @@ class Polygon:
         return inside
 
     def contains_box_center(self, box: BoundingBox) -> bool:
-        """Return True if the bounding box center lies inside the Protected Zone."""
+        """Return True if the pixel bounding box center lies inside a pixel Protected Zone."""
+        if self.normalized:
+            raise ValueError(
+                "Convert normalized Protected Zone to pixel coordinates before testing a "
+                "pixel BoundingBox."
+            )
         return self.contains(box.center)
 
 

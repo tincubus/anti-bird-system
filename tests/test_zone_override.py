@@ -425,7 +425,16 @@ def test_load_config_and_load_config_with_base_auto_layer_override(tmp_path: Pat
     with pytest.raises(ZoneOverrideError) as exc_info:
         load_config(config_file)
     assert "secret-config-value" not in str(exc_info.value)
+    assert exc_info.value.__cause__ is None
     assert load_config(config_file, apply_override=False).protected_zone == base2.protected_zone
+
+    # Resetting removes the override and restores the base Protected Zone on reload.
+    restored = store.reset()
+    assert restored == base2.protected_zone
+    effective3, _base3, active3 = load_config_with_base(config_file)
+    assert active3 is False
+    assert effective3.protected_zone == base2.protected_zone
+    assert load_config(config_file).protected_zone == base2.protected_zone
 
 
 def test_cli_replay_snapshot_and_run_auto_layer_zone_override_and_fail_on_corrupt(
@@ -435,10 +444,12 @@ def test_cli_replay_snapshot_and_run_auto_layer_zone_override_and_fail_on_corrup
     config_file = tmp_path / "config.yaml"
     config_file.write_text(_CLI_BASE_CONFIG_YAML, encoding="utf-8")
     base_bytes = config_file.read_bytes()
+    base_zone = load_config(config_file, apply_override=False).protected_zone
 
     # Override covers bottom-right quadrant [0.5..1.0, 0.5..1.0] (base covers top-left 20x20).
     override_path = tmp_path / "zone_override.yaml"
-    ZoneOverrideStore(override_path=override_path, base_zone=_base_zone()).save(
+    store = ZoneOverrideStore(override_path=override_path, base_zone=base_zone)
+    store.save(
         [
             {"x": 0.5, "y": 0.5},
             {"x": 1.0, "y": 0.5},
@@ -540,6 +551,13 @@ def test_cli_replay_snapshot_and_run_auto_layer_zone_override_and_fail_on_corrup
         assert "Zone Override" in failed.output
         assert "cli-override-secret" not in failed.output
 
+    # 5. Resetting restores the base Protected Zone for replay (bottom-right bird no longer fires).
+    store.reset()
+    restored_res = runner.invoke(app, ["replay", str(img_path), "--config", str(config_file)])
+    assert restored_res.exit_code == 0, restored_res.output
+    assert "Pulses fired: 0" in restored_res.output
+    assert "no_bird: 1" in restored_res.output
+
 
 def test_normalized_polygon_in_annotate_motion_and_policy() -> None:
     norm_zone = Polygon(
@@ -607,3 +625,154 @@ def test_normalized_polygon_in_annotate_motion_and_policy() -> None:
 
     decision = policy.evaluate((bird,), frame_size=(160, 120))
     assert decision.kind is DecisionKind.TRIGGERED
+
+
+def test_zone_override_structured_errors_redact_unknown_keys_and_suppress_cause(
+    tmp_path: Path,
+) -> None:
+    store = ZoneOverrideStore(
+        override_path=tmp_path / "zone_override.yaml",
+        base_zone=_base_zone(),
+    )
+
+    # Single bad vertex produces structured issue without spurious tuple too_short error.
+    with pytest.raises(ZoneOverrideError) as exc_info:
+        store.save(
+            [
+                {"x": "0.1", "y": 0.1},
+                {"x": 0.8, "y": 0.1},
+                {"x": 0.8, "y": 0.8},
+            ]
+        )
+    assert exc_info.value.__cause__ is None
+    assert len(exc_info.value.issues) == 1
+    issue_dict = exc_info.value.issues[0].to_dict()
+    assert issue_dict["field"] == "protected_zone.vertices.0.x"
+    assert "too_short" not in {item.code for item in exc_info.value.issues}
+
+    # Unknown keys (including secrets and credential-bearing URLs) are never echoed.
+    secret_key = "MY_RTSP_SECRET_KEY_123"
+    url_key = "rtsp://user:MY_URL_PASS_456@cam"
+    for bad_yaml in (
+        f"{secret_key}: 1\n",
+        (
+            "protected_zone:\n"
+            f"  {secret_key}: 1\n"
+            "  vertices:\n"
+            "    - {x: 0.1, y: 0.1}\n"
+            "    - {x: 0.8, y: 0.1}\n"
+            "    - {x: 0.8, y: 0.8}\n"
+        ),
+        (
+            "protected_zone:\n"
+            "  vertices:\n"
+            f"    - {{x: 0.1, y: 0.1, '{url_key}': 1}}\n"
+            "    - {x: 0.8, y: 0.1}\n"
+            "    - {x: 0.8, y: 0.8}\n"
+        ),
+    ):
+        store.override_path.write_text(bad_yaml, encoding="utf-8")
+        with pytest.raises(ZoneOverrideError) as load_exc:
+            store.load()
+        assert load_exc.value.__cause__ is None
+        assert secret_key not in str(load_exc.value)
+        assert "MY_URL_PASS_456" not in str(load_exc.value)
+        assert "<unknown>" in str(load_exc.value)
+
+
+def test_zone_override_load_rejects_duplicate_keys_deep_yaml_oversized_fifo_and_nul_path(
+    tmp_path: Path,
+) -> None:
+    base = _base_zone()
+
+    dup_path = tmp_path / "dup.yaml"
+    dup_path.write_text(
+        "protected_zone:\n"
+        "  vertices: [{x: 0.1, y: 0.1}, {x: 0.5, y: 0.1}, {x: 0.5, y: 0.5}]\n"
+        "protected_zone:\n"
+        "  vertices: [{x: 0.2, y: 0.2}, {x: 0.8, y: 0.2}, {x: 0.8, y: 0.8}]\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ZoneOverrideError):
+        ZoneOverrideStore(override_path=dup_path, base_zone=base).load()
+
+    deep_path = tmp_path / "deep.yaml"
+    deep_path.write_text("[" * 1000 + "]" * 1000, encoding="utf-8")
+    with pytest.raises(ZoneOverrideError) as deep_exc:
+        ZoneOverrideStore(override_path=deep_path, base_zone=base).load()
+    assert deep_exc.value.__cause__ is None
+
+    big_path = tmp_path / "big.yaml"
+    big_path.write_bytes(b"a" * (64 * 1024 + 1))
+    with pytest.raises(ZoneOverrideError) as big_exc:
+        ZoneOverrideStore(override_path=big_path, base_zone=base).load()
+    assert big_exc.value.issues[0].code == "file_too_large"
+
+    if hasattr(os, "mkfifo"):
+        fifo_path = tmp_path / "pipe.yaml"
+        os.mkfifo(fifo_path)
+        with pytest.raises(ZoneOverrideError) as fifo_exc:
+            ZoneOverrideStore(override_path=fifo_path, base_zone=base).load()
+        assert fifo_exc.value.issues[0].code == "not_regular_file"
+
+    nul_path = Path(f"{tmp_path}/bad\x00override.yaml")
+    nul_store = ZoneOverrideStore(override_path=nul_path, base_zone=base)
+    assert nul_store.is_active() is True
+    with pytest.raises(ZoneOverrideError):
+        nul_store.load()
+    with pytest.raises(ZoneOverrideError):
+        nul_store.save(_valid_norm_vertices())
+    with pytest.raises(ZoneOverrideError):
+        nul_store.reset()
+
+
+def test_zone_override_fsyncs_parent_dir_and_suppresses_temp_cleanup_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    synced_dirs: list[Path] = []
+    monkeypatch.setattr("anti_bird.zone_override._fsync_directory", synced_dirs.append)
+
+    override_path = tmp_path / "zone_override.yaml"
+    store = ZoneOverrideStore(override_path=override_path, base_zone=_base_zone())
+    store.save(_valid_norm_vertices())
+    assert synced_dirs == [tmp_path]
+
+    store.reset()
+    assert synced_dirs == [tmp_path, tmp_path]
+
+    # Second reset (file already absent) does not needlessly fsync.
+    store.reset()
+    assert synced_dirs == [tmp_path, tmp_path]
+
+    # Cleanup unlink error in finally must not mask primary ZoneOverrideError.
+    def _boom_replace(_src: str | os.PathLike[str], _dst: str | os.PathLike[str]) -> None:
+        raise OSError("rename failed")
+
+    orig_unlink = Path.unlink
+
+    def _boom_unlink(self: Path, missing_ok: bool = False) -> None:
+        if self.name.startswith(".tmp_zone_"):
+            raise OSError("unlink failed")
+        orig_unlink(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr("anti_bird.zone_override.os.replace", _boom_replace)
+    monkeypatch.setattr(Path, "unlink", _boom_unlink)
+    with pytest.raises(ZoneOverrideError, match="Failed to write Zone Override file"):
+        store.save(_valid_norm_vertices())
+
+
+def test_polygon_guards_normalized_flag_and_pixel_box_center() -> None:
+    with pytest.raises(ValueError, match="boolean"):
+        Polygon(
+            vertices=(Point(x=0.0, y=0.0), Point(x=1.0, y=0.0), Point(x=0.5, y=1.0)),
+            normalized=1,  # type: ignore[arg-type]
+        )
+
+    norm_zone = Polygon(
+        vertices=(Point(x=0.0, y=0.0), Point(x=1.0, y=0.0), Point(x=0.5, y=1.0)),
+        normalized=True,
+    )
+    with pytest.raises(ValueError, match="pixel"):
+        norm_zone.contains_box_center(BoundingBox(x1=10.0, y1=10.0, x2=20.0, y2=20.0))
+
