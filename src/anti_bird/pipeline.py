@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import contextlib
 import random
+import threading
 from collections.abc import Sequence
 from dataclasses import dataclass
 
 from anti_bird.config import AppConfig
-from anti_bird.domain import DecisionKind, Detection, Frame, PolicyDecision
+from anti_bird.domain import DecisionKind, Detection, Frame, PolicyDecision, Polygon
 from anti_bird.motion import ProtectedZoneMotionGate
 from anti_bird.observability import (
     EventKind,
@@ -52,33 +53,48 @@ class DetectionPipeline:
         self._clock = clock
         self._event_sink = event_sink
         self._snapshot_store = snapshot_store
+        self._state_lock = threading.RLock()
         self._motion_gate = ProtectedZoneMotionGate(
             config=config.motion_gate,
             zone=config.protected_zone.to_polygon(),
         )
         self._policy = TriggerPolicy(config=config, clock=clock, rng=rng)
 
+    def update_protected_zone(self, new_zone: Polygon) -> None:
+        """Atomically swap the active Protected Zone across motion gate, policy, and snapshots."""
+        with self._state_lock:
+            self._motion_gate.update_zone(new_zone)
+            self._policy.update_zone(new_zone)
+            if self._snapshot_store is not None:
+                self._snapshot_store.update_zone(new_zone)
+
     def _save_snapshot(
         self,
         frame: Frame,
         event: EventKind,
         detections: Sequence[Detection],
+        zone: Polygon,
     ) -> tuple[str | None, str | None]:
         if self._snapshot_store is None:
             return None, None
         try:
-            saved = self._snapshot_store.save_annotated(frame, event, detections)
+            saved = self._snapshot_store.save_annotated(frame, event, detections, zone=zone)
         except (OSError, RuntimeError, ValueError) as exc:
             return None, f"Snapshot write failed ({type(exc).__name__})."
         return (str(saved) if saved is not None else None), None
 
-    def _emit_decision(self, frame: Frame, decision: PolicyDecision) -> None:
+    def _emit_decision(
+        self,
+        frame: Frame,
+        decision: PolicyDecision,
+        evaluated_zone: Polygon,
+    ) -> None:
         if self._event_sink is None and self._snapshot_store is None:
             return
         if decision.kind is DecisionKind.TRIGGERED:
             event_kind = EventKind.TRIGGER
             snapshot_path, snapshot_error = self._save_snapshot(
-                frame, event_kind, decision.bird_detections
+                frame, event_kind, decision.bird_detections, evaluated_zone
             )
         elif decision.kind is DecisionKind.SAFETY_VETO:
             event_kind = EventKind.SAFETY_VETO
@@ -86,6 +102,7 @@ class DetectionPipeline:
                 frame,
                 event_kind,
                 decision.bird_detections + decision.veto_detections,
+                evaluated_zone,
             )
         elif decision.kind is DecisionKind.HOURLY_CAP_REACHED:
             event_kind = EventKind.HOURLY_CAP_SUPPRESSED
@@ -134,14 +151,23 @@ class DetectionPipeline:
                 raise
             for frame in self._frame_source.frames():
                 frames_processed += 1
-                if not self._motion_gate.should_run_detector(frame):
+                with self._state_lock:
+                    should_run = self._motion_gate.should_run_detector(frame)
+                if not should_run:
                     kind = DecisionKind.SKIPPED_NO_MOTION
                     decision_counts[kind] = decision_counts.get(kind, 0) + 1
                     continue
                 detections = self._detector.detect(frame)
-                decision = self._policy.evaluate(detections)
+                frame_size = (
+                    (int(frame.image.shape[1]), int(frame.image.shape[0]))
+                    if frame.image.ndim >= 2
+                    else None
+                )
+                with self._state_lock:
+                    decision = self._policy.evaluate(detections, frame_size=frame_size)
+                    evaluated_zone = self._policy.zone
                 decision_counts[decision.kind] = decision_counts.get(decision.kind, 0) + 1
-                self._emit_decision(frame, decision)
+                self._emit_decision(frame, decision, evaluated_zone)
                 if decision.kind is DecisionKind.TRIGGERED and decision.pulse is not None:
                     try:
                         self._actuator.fire(decision.pulse)

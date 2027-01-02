@@ -85,6 +85,16 @@ class ProtectedZoneMotionGate:
         self._prev_gray: NDArray[np.float32] | None = None
         self._last_inference_monotonic: float | None = None
 
+    def update_zone(self, zone: Polygon) -> None:
+        """Swap the Protected Zone polygon and invalidate cached mask and baseline."""
+        self._zone = zone
+        self._mask_shape = None
+        self._zone_mask = None
+        self._zone_mask_f32 = None
+        self._blur_den = None
+        self._zone_pixel_count = 0
+        self._prev_gray = None
+
     def should_run_detector(self, frame: Frame) -> bool:
         """Return True when the detector must run on this frame."""
         if not self._config.enabled:
@@ -136,7 +146,8 @@ class ProtectedZoneMotionGate:
             )
 
         height, width = shape
-        raw_vertices = [(vertex.x, vertex.y) for vertex in self._zone.vertices]
+        pixel_zone = self._zone.to_pixel_polygon(width, height)
+        raw_vertices = [(vertex.x, vertex.y) for vertex in pixel_zone.vertices]
         clipped = _clip_polygon_to_rect(
             raw_vertices,
             min_x=-0.5,
