@@ -27,3 +27,15 @@ _Avoid_: Scare device, repeller, actuator hardware
 **Deterrence Pulse**:
 A bounded, randomized activation command consisting of one or more relay-safe ON/OFF segments emitted by the policy engine to the **Deterrent** actuator interface.
 _Avoid_: Trigger signal, zap, siren burst, relay toggle
+
+**Annotated Snapshot**:
+A human-inspection image of a captured camera frame with detection bounding boxes, labels/scores, and the **Protected Zone** polygon drawn directly onto the pixels.
+_Avoid_: Debug image, overlay photo, training image
+
+**Training Sample**:
+A clean, unannotated camera frame paired with object-detection pre-labels and capture metadata, harvested for offline model fine-tuning without visual overlays baked into the pixels.
+_Avoid_: Raw snapshot, dataset frame, harvest image
+
+**Zone Override**:
+A writable runtime definition of the **Protected Zone** edited through the local dashboard and layered over the read-only base configuration without mutating it.
+_Avoid_: Dynamic config, UI config, live polygon
