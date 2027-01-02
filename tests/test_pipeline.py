@@ -1727,3 +1727,276 @@ def test_hot_reload_during_snapshot_emit_draws_evaluated_zone(tmp_path: Path) ->
     assert np.all(img[50, 75] < 10)
 
 
+def _clean_textured_bgr(width: int = 120, height: int = 100) -> np.ndarray:
+    xs = np.linspace(20, 140, width, dtype=np.uint8)
+    ys = np.linspace(30, 110, height, dtype=np.uint8)
+    blue = np.broadcast_to(xs[None, :], (height, width)).copy()
+    green = np.broadcast_to(ys[:, None], (height, width)).copy()
+    red = np.full((height, width), 85, dtype=np.uint8)
+    return np.stack([blue, green, red], axis=2)
+
+
+def test_pipeline_harvests_clean_training_samples_alongside_annotated_snapshots(
+    tmp_path: Path,
+) -> None:
+    from anti_bird.config import TrainingSampleConfig
+    from anti_bird.training_samples import SampleCategory, TrainingSampleStore
+
+    base = datetime(2026, 12, 29, 10, 0, 0)
+    clock = VirtualClock(start_wall=base, start_monotonic=0.0)
+    clean_frame_img = _clean_textured_bgr()
+    snap_dir = tmp_path / "snapshots"
+    sample_dir = tmp_path / "samples"
+    config = _make_config(min_detections=1, cooldown_seconds=0.0)
+    snap_store = SnapshotStore(
+        config=SnapshotConfig(enabled=True, directory=snap_dir),
+        zone=config.protected_zone.to_polygon(),
+        clock=clock,
+    )
+    sample_store = TrainingSampleStore(
+        config=TrainingSampleConfig(enabled=True, directory=sample_dir, jpeg_quality=95),
+        detector_config=config.detector,
+        clock=clock,
+    )
+    bird = _detection_at(50.0, 50.0, label="bird", confidence=0.9)
+    person = _detection_at(10.0, 10.0, label="person", confidence=0.95)
+    source = FakeFrameSource(
+        clock,
+        [(base, 0.0), (base + timedelta(seconds=1.0), 1.0)],
+        images=[clean_frame_img.copy(), clean_frame_img.copy()],
+    )
+    detector = ScriptedDetector({0: (bird,), 1: (bird, person)})
+    actuator = DryRunActuator()
+
+    summary = DetectionPipeline(
+        config=config,
+        frame_source=source,
+        detector=detector,
+        actuator=actuator,
+        clock=clock,
+        snapshot_store=snap_store,
+        training_sample_store=sample_store,
+    ).run()
+
+    assert summary.pulses_fired == 1
+    assert summary.decision_counts == {
+        DecisionKind.TRIGGERED: 1,
+        DecisionKind.SAFETY_VETO: 1,
+    }
+    samples, total = sample_store.list_samples()
+    assert total == 2
+    by_category = {s.category: s for s in samples}
+    assert set(by_category) == {SampleCategory.TRIGGER, SampleCategory.SAFETY_VETO}
+    assert len(by_category[SampleCategory.TRIGGER].detections) == 1
+    assert len(by_category[SampleCategory.SAFETY_VETO].detections) == 2
+
+    # Annotated snapshot has drawn pure-green box pixels; Training Sample remains clean.
+    snap_img = cv2.imread(str(sorted(snap_dir.glob("*.jpg"))[0]))
+    trigger_id = by_category[SampleCategory.TRIGGER].sample_id
+    sample_img = cv2.imread(str(sample_store.get_image_path(trigger_id)))
+    assert snap_img is not None and sample_img is not None
+    snap_green = (snap_img[:, :, 1] > 220) & (snap_img[:, :, 0] < 40) & (snap_img[:, :, 2] < 40)
+    sample_green = (
+        (sample_img[:, :, 1] > 220) & (sample_img[:, :, 0] < 40) & (sample_img[:, :, 2] < 40)
+    )
+    assert int(np.sum(snap_green)) > 0
+    assert int(np.sum(sample_green)) == 0
+    diff = np.abs(sample_img.astype(np.float32) - clean_frame_img.astype(np.float32))
+    assert float(np.mean(diff)) < 2.0
+
+
+def test_pipeline_isolates_uncertain_detections_from_policy_and_applies_cooldown(
+    tmp_path: Path,
+) -> None:
+    from collections.abc import Sequence
+
+    from anti_bird.config import TrainingSampleConfig
+    from anti_bird.training_samples import SampleCategory, TrainingSampleStore
+
+    base = datetime(2026, 12, 29, 10, 0, 0)
+    clock = VirtualClock(start_wall=base, start_monotonic=0.0)
+    sample_dir = tmp_path / "samples"
+    config = _make_config(min_detections=2, window_seconds=60.0, cooldown_seconds=0.0)
+    config = config.model_copy(
+        update={
+            "training_samples": TrainingSampleConfig(
+                enabled=True,
+                directory=sample_dir,
+                uncertain_min_confidence=0.15,
+                uncertain_cooldown_seconds=30.0,
+            )
+        }
+    )
+    sample_store = TrainingSampleStore(
+        config=config.training_samples,
+        detector_config=config.detector,
+        clock=clock,
+    )
+
+    uncertain_bird = _detection_at(50.0, 50.0, label="bird", confidence=0.20)
+    uncertain_person = _detection_at(20.0, 20.0, label="person", confidence=0.18)
+    primary_bird = _detection_at(50.0, 50.0, label="bird", confidence=0.90)
+
+    class _UncertainDetector:
+        def __init__(self) -> None:
+            self.uncertain_calls = 0
+
+        def detect(self, frame: Frame) -> Sequence[Detection]:
+            raise AssertionError("detect() should not be called when uncertain capture is active")
+
+        def detect_with_uncertain(
+            self,
+            frame: Frame,
+            *,
+            uncertain_min_confidence: float,
+        ) -> tuple[Sequence[Detection], Sequence[Detection]]:
+            assert uncertain_min_confidence == 0.15
+            self.uncertain_calls += 1
+            if frame.sequence == 0:
+                return (), (uncertain_bird, uncertain_person)
+            if frame.sequence in (1, 2):
+                return (), (uncertain_bird,)
+            if frame.sequence == 3:
+                return (primary_bird,), ()
+            return (primary_bird,), (uncertain_person,)
+
+    steps = [(base + timedelta(seconds=t), t) for t in (0.0, 10.0, 30.0, 31.0, 32.0)]
+    source = FakeFrameSource(
+        clock,
+        steps,
+        images=[_clean_textured_bgr() for _ in steps],
+    )
+    detector = _UncertainDetector()
+    actuator = DryRunActuator()
+
+    summary = DetectionPipeline(
+        config=config,
+        frame_source=source,
+        detector=detector,
+        actuator=actuator,
+        clock=clock,
+        training_sample_store=sample_store,
+    ).run()
+
+    assert detector.uncertain_calls == 5
+    assert summary.pulses_fired == 1
+    assert summary.decision_counts == {
+        DecisionKind.NO_BIRD: 3,
+        DecisionKind.UNCONFIRMED_PRESENCE: 1,
+        DecisionKind.TRIGGERED: 1,
+    }
+    samples, total = sample_store.list_samples()
+    assert total == 3
+    uncertain_samples = [s for s in samples if s.category is SampleCategory.UNCERTAIN]
+    trigger_samples = [s for s in samples if s.category is SampleCategory.TRIGGER]
+    assert len(uncertain_samples) == 2
+    assert len(trigger_samples) == 1
+    assert [d["label"] for d in trigger_samples[0].detections] == ["bird"]
+
+
+def test_pipeline_isolates_training_sample_errors_and_releases_state_lock(
+    tmp_path: Path,
+) -> None:
+    from collections.abc import Sequence
+
+    from anti_bird.config import TrainingSampleConfig
+    from anti_bird.observability import EventKind, EventRecord
+    from anti_bird.training_samples import SampleCategory, TrainingSampleRecord, TrainingSampleStore
+
+    base = datetime(2026, 12, 29, 10, 0, 0)
+    clock = VirtualClock(start_wall=base, start_monotonic=0.0)
+    config = _make_config(min_detections=1, cooldown_seconds=0.0)
+    config = config.model_copy(
+        update={
+            "training_samples": TrainingSampleConfig(
+                enabled=True,
+                directory=tmp_path / "samples",
+                uncertain_min_confidence=0.15,
+            )
+        }
+    )
+    recorded_events: list[EventRecord] = []
+
+    class _MemorySink:
+        def emit(self, record: EventRecord) -> None:
+            recorded_events.append(record)
+
+        def close(self) -> None:
+            pass
+
+    pipeline_holder: list[DetectionPipeline] = []
+    lock_acquired_in_thread: list[bool] = []
+    new_zone = Polygon(
+        vertices=(Point(0.0, 0.0), Point(1.0, 0.0), Point(1.0, 1.0), Point(0.0, 1.0)),
+        normalized=True,
+    )
+
+    class _FailingStore(TrainingSampleStore):
+        def save_sample(
+            self,
+            frame: Frame,
+            category: SampleCategory,
+            detections: Sequence[Detection],
+            *,
+            timestamp: datetime | None = None,
+        ) -> TrainingSampleRecord | None:
+            if category is SampleCategory.TRIGGER:
+                # Verify _state_lock is NOT held during save_sample.
+                def _updater() -> None:
+                    pipeline_holder[0].update_protected_zone(new_zone)
+                    lock_acquired_in_thread.append(True)
+
+                worker = threading.Thread(target=_updater)
+                worker.start()
+                worker.join(timeout=2.0)
+            raise OSError("disk full")
+
+    class _Detector:
+        def detect(self, frame: Frame) -> Sequence[Detection]:
+            return ()
+
+        def detect_with_uncertain(
+            self,
+            frame: Frame,
+            *,
+            uncertain_min_confidence: float,
+        ) -> tuple[Sequence[Detection], Sequence[Detection]]:
+            if frame.sequence == 0:
+                return (), (_detection_at(50.0, 50.0, confidence=0.2),)
+            return (_detection_at(50.0, 50.0, confidence=0.9),), ()
+
+    actuator = DryRunActuator()
+    pipeline = DetectionPipeline(
+        config=config,
+        frame_source=FakeFrameSource(
+            clock,
+            [(base, 0.0), (base + timedelta(seconds=1.0), 1.0)],
+            images=[_clean_textured_bgr(), _clean_textured_bgr()],
+        ),
+        detector=_Detector(),
+        actuator=actuator,
+        clock=clock,
+        event_sink=_MemorySink(),
+        training_sample_store=_FailingStore(
+            config=config.training_samples,
+            detector_config=config.detector,
+            clock=clock,
+        ),
+    )
+    pipeline_holder.append(pipeline)
+
+    summary = pipeline.run()
+
+    assert summary.pulses_fired == 1
+    assert lock_acquired_in_thread == [True]
+    assert any(
+        ev.event is EventKind.TRAINING_SAMPLE_ERROR and ev.error is not None
+        for ev in recorded_events
+    )
+    trigger_events = [ev for ev in recorded_events if ev.event is EventKind.TRIGGER]
+    assert len(trigger_events) == 1
+    assert trigger_events[0].error is not None
+    assert "Training sample write failed" in trigger_events[0].error
+
+
+

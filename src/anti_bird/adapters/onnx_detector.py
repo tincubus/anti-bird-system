@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -208,8 +209,7 @@ class OnnxYoloDetector:
         self._class_labels: dict[int, str] = {**config.bird_class_ids, **config.veto_class_ids}
         self._min_features = max(self._class_labels) + 5
 
-    def detect(self, frame: Frame) -> Sequence[Detection]:
-        """Preprocess frame, run CPU ONNX inference, and emit NMS-filtered detections."""
+    def _run_detection(self, frame: Frame, min_confidence: float) -> tuple[Detection, ...]:
         input_tensor, meta = _letterbox(frame.image, self._input_size)
         try:
             raw_outputs = self._session.run([self._output_name], {self._input_name: input_tensor})
@@ -227,7 +227,7 @@ class OnnxYoloDetector:
         max_h = float(meta.orig_height)
         for class_id, label in sorted(self._class_labels.items()):
             scores = predictions[:, 4 + class_id]
-            candidate_indices = np.flatnonzero(scores >= self._confidence_threshold)
+            candidate_indices = np.flatnonzero(scores >= min_confidence)
             if candidate_indices.size == 0:
                 continue
 
@@ -269,3 +269,33 @@ class OnnxYoloDetector:
             )
         )
         return tuple(detections)
+
+    def detect(self, frame: Frame) -> Sequence[Detection]:
+        """Preprocess frame, run CPU ONNX inference, and emit NMS-filtered detections."""
+        return self._run_detection(frame, self._confidence_threshold)
+
+    def detect_with_uncertain(
+        self,
+        frame: Frame,
+        *,
+        uncertain_min_confidence: float,
+    ) -> tuple[Sequence[Detection], Sequence[Detection]]:
+        """Run one forward pass and split NMS-filtered detections into (primary, uncertain)."""
+        if (
+            isinstance(uncertain_min_confidence, bool)
+            or not isinstance(uncertain_min_confidence, (int, float))
+            or not math.isfinite(uncertain_min_confidence)
+            or not (0.0 <= uncertain_min_confidence < self._confidence_threshold)
+        ):
+            raise ValueError(
+                "uncertain_min_confidence must be a finite number satisfying "
+                "0.0 <= uncertain_min_confidence < confidence_threshold."
+            )
+        all_detections = self._run_detection(frame, float(uncertain_min_confidence))
+        primary = tuple(
+            det for det in all_detections if det.confidence >= self._confidence_threshold
+        )
+        uncertain = tuple(
+            det for det in all_detections if det.confidence < self._confidence_threshold
+        )
+        return primary, uncertain

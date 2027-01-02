@@ -36,6 +36,7 @@ class EventKind(StrEnum):
     HOURLY_CAP_SUPPRESSED = "hourly_cap_suppressed"
     STREAM_ERROR = "stream_error"
     ACTUATOR_ERROR = "actuator_error"
+    TRAINING_SAMPLE_ERROR = "training_sample_error"
 
 
 def serialize_detection(detection: Detection) -> dict[str, object]:

@@ -515,3 +515,50 @@ def test_cli_replay_exits_cleanly_for_missing_and_corrupt_onnx_model(tmp_path: P
     assert "error:" in corrupt.output.lower()
     assert "unable to load onnx model" in corrupt.output.lower()
     assert "Traceback" not in corrupt.output
+
+
+def test_cli_replay_training_samples_status_and_uncertain_harvest(tmp_path: Path) -> None:
+    image_path = tmp_path / "frame.png"
+    _write_solid_image(image_path, 60, width=64, height=64)
+    runner = CliRunner()
+
+    default_cfg = _write_config(tmp_path)
+    default_res = runner.invoke(app, ["replay", str(image_path), "--config", str(default_cfg)])
+    assert default_res.exit_code == 0, default_res.output
+    assert "Training samples: disabled" in default_res.output
+    assert not (tmp_path / "training_samples").exists()
+
+    # Model emits one uncertain bird at score 0.20 (below threshold 0.50, above floor 0.15).
+    raw_out = np.zeros((1, 6, 1), dtype=np.float32)
+    raw_out[0, :, 0] = [32.0, 32.0, 20.0, 20.0, 0.20, 0.0]
+    model_path = write_constant_yolo_model(tmp_path / "uncertain.onnx", raw_out, input_size=64)
+    sample_dir = tmp_path / "harvested"
+    enabled_cfg = tmp_path / "enabled.yaml"
+    enabled_cfg.write_text(
+        _VALID_CONFIG_YAML
+        + f"""detector:
+  model_path: {model_path.name}
+  input_size: 64
+  confidence_threshold: 0.5
+  bird_class_ids:
+    0: bird
+  veto_class_ids:
+    1: person
+training_samples:
+  enabled: true
+  directory: {sample_dir.name}
+  uncertain_min_confidence: 0.15
+  uncertain_cooldown_seconds: 30.0
+""",
+        encoding="utf-8",
+    )
+
+    enabled_res = runner.invoke(app, ["replay", str(image_path), "--config", str(enabled_cfg)])
+    assert enabled_res.exit_code == 0, enabled_res.output
+    assert f"Training samples: enabled ({sample_dir.resolve()})" in enabled_res.output
+    assert "Pulses fired: 0" in enabled_res.output
+    assert "no_bird: 1" in enabled_res.output
+    assert len(list(sample_dir.glob("*.jpg"))) == 1
+    assert len(list(sample_dir.glob("*.txt"))) == 1
+    assert len(list(sample_dir.glob("*.json"))) == 1
+
