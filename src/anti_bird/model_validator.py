@@ -28,16 +28,25 @@ DEFAULT_BENCHMARK_RUNS = 10
 DEFAULT_IOU_THRESHOLD = 0.5
 _DUMMY_TIMESTAMP = datetime(2026, 1, 1, tzinfo=UTC)
 _NON_NEG_INT_PATTERN = re.compile(r"[0-9]+")
-# Guards canonical 160/320/640 YOLO models (525/2100/8400 anchors) with too few classes
-# from silently flipping to "transposed", while keeping COCO-sized transposed fixtures
-# like (1, 5, 84) valid.
-_MAX_AMBIGUOUS_TRANSPOSED_FEATURES = 256
-_YOLO_LAYOUT_CANDIDATES: tuple[tuple[str, Path, Path], ...] = (
+# Guards large-N YOLO exports (e.g., 160/320/640 -> 525/2100/8400 anchors) with too few
+# features from silently flipping layout in either direction, while keeping small transposed
+# COCO-sized fixtures like (1, 5, 84) valid.
+_MAX_AMBIGUOUS_SMALL_FEATURE_AXIS = 256
+_COLLAPSED_SCHEME_URL_RE = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*):/(?=[^/\s]*@)")
+
+YoloLayout = Literal["images/val + labels/val", "images + labels", "flat"]
+_YOLO_LAYOUT_CANDIDATES: tuple[tuple[YoloLayout, Path, Path], ...] = (
     ("images/val + labels/val", Path("images/val"), Path("labels/val")),
     ("images + labels", Path("images"), Path("labels")),
 )
 
 ClassRole = Literal["bird", "veto"]
+
+
+def _redact_text(text: str) -> str:
+    """Redact credentialed URLs, including single-slash forms collapsed by pathlib.Path."""
+    expanded = _COLLAPSED_SCHEME_URL_RE.sub(r"\1://", text)
+    return redact_urls_in_text(expanded)
 
 
 class ModelValidationError(ValueError):
@@ -88,7 +97,7 @@ class DatasetEvaluation:
     """Aggregated evaluation results across a labeled YOLO validation set."""
 
     val_dir: Path
-    layout: str
+    layout: YoloLayout
     images_evaluated: int
     iou_threshold: float
     min_veto_recall: float
@@ -172,12 +181,21 @@ def _check_class_count_layout_ambiguity(
         feature_dim, anchor_dim = contract.output_shape[2], contract.output_shape[1]
         suspected_layout = "transposed (1, N, 4+C)"
 
-    if 4 <= feature_dim < min_features and anchor_dim > _MAX_AMBIGUOUS_TRANSPOSED_FEATURES:
-        num_classes = feature_dim - 4
+    if feature_dim < min_features and anchor_dim > _MAX_AMBIGUOUS_SMALL_FEATURE_AXIS:
+        if feature_dim < 4:
+            detail = (
+                f"with only {feature_dim} feature(s) (requires at least {min_features}, "
+                "including 4 box coordinates)."
+            )
+        else:
+            num_classes = feature_dim - 4
+            detail = (
+                f"with only {num_classes} class(es), which is out of range for configured "
+                f"class IDs (requires at least {min_features} features)."
+            )
         raise ModelValidationError(
             f"ONNX model output shape {contract.output_shape} appears to be {suspected_layout} "
-            f"with only {num_classes} class(es), which is out of range for configured class IDs "
-            f"(requires at least {min_features} features)."
+            f"{detail}"
         )
 
 
@@ -207,7 +225,7 @@ def _benchmark_latency(
     )
 
 
-def _resolve_yolo_dirs(val_dir: Path) -> tuple[str, Path, Path]:
+def _resolve_yolo_dirs(val_dir: Path) -> tuple[YoloLayout, Path, Path]:
     if not os.path.lexists(val_dir):
         raise ModelValidationError(f"Validation directory not found: {val_dir}")
     if not val_dir.is_dir():
@@ -231,7 +249,7 @@ def _resolve_yolo_dirs(val_dir: Path) -> tuple[str, Path, Path]:
     return "flat", val_dir, val_dir
 
 
-def _discover_validation_pairs(val_dir: Path) -> tuple[str, list[tuple[Path, Path]]]:
+def _discover_validation_pairs(val_dir: Path) -> tuple[YoloLayout, list[tuple[Path, Path]]]:
     layout, images_dir, labels_dir = _resolve_yolo_dirs(val_dir)
     image_paths: list[Path] = []
     for entry in sorted(images_dir.iterdir(), key=lambda path: path.name):
@@ -500,7 +518,7 @@ def validate_model(
     try:
         validated_config = config.with_model_path(resolved_model_path)
     except ValueError as exc:
-        raise ModelValidationError(redact_urls_in_text(str(exc))) from None
+        raise ModelValidationError(_redact_text(str(exc))) from None
 
     detector_config = validated_config.detector
     configured_class_ids: dict[int, str] = {
@@ -513,7 +531,7 @@ def validate_model(
         detector = OnnxYoloDetector(detector_config)
         contract = detector.probe_contract(dummy_frame)
     except (OSError, ValueError) as exc:
-        raise ModelValidationError(redact_urls_in_text(str(exc))) from None
+        raise ModelValidationError(_redact_text(str(exc))) from None
 
     _check_class_count_layout_ambiguity(contract, configured_class_ids)
 
@@ -537,12 +555,12 @@ def validate_model(
             else None
         )
     except ModelValidationError as exc:
-        redacted = redact_urls_in_text(str(exc))
+        redacted = _redact_text(str(exc))
         if redacted != str(exc):
             raise ModelValidationError(redacted) from None
         raise
     except (OSError, ValueError) as exc:
-        raise ModelValidationError(redact_urls_in_text(str(exc))) from None
+        raise ModelValidationError(_redact_text(str(exc))) from None
 
     return ModelValidationReport(
         model_path=resolved_model_path,

@@ -652,8 +652,12 @@ def _format_class_map(class_map: Mapping[int, str]) -> str:
     return ", ".join(f"{class_id}: {label}" for class_id, label in sorted(class_map.items()))
 
 
+def _is_ungated_veto(role: ClassRole, *, is_gated: bool) -> bool:
+    return role == "veto" and not is_gated
+
+
 def _format_class_role(role: ClassRole, *, is_gated: bool) -> str:
-    if role == "veto" and not is_gated:
+    if _is_ungated_veto(role, is_gated=is_gated):
         return "veto (ungated)"
     return role
 
@@ -703,7 +707,19 @@ def _echo_evaluation_table(report: ModelValidationReport) -> None:
                 err=True,
             )
     else:
-        typer.echo(f"Safety Veto Recall Gate: PASS (threshold {evaluation.min_veto_recall:.3f})")
+        gated_metrics = [m for m in evaluation.class_metrics if m.is_gated]
+        if not gated_metrics:
+            typer.echo("Safety Veto Recall Gate: NOT ENFORCED (no gated Safety Veto classes)")
+        elif not any(m.gt_count >= 1 for m in gated_metrics):
+            typer.echo(
+                f"Safety Veto Recall Gate: PASS "
+                f"(threshold {evaluation.min_veto_recall:.3f}; "
+                "0 gated classes present in dataset)"
+            )
+        else:
+            typer.echo(
+                f"Safety Veto Recall Gate: PASS (threshold {evaluation.min_veto_recall:.3f})"
+            )
 
 
 def _echo_validation_report(report: ModelValidationReport) -> None:
@@ -717,7 +733,7 @@ def _echo_validation_report(report: ModelValidationReport) -> None:
         ungated = [
             m.label
             for m in report.evaluation.class_metrics
-            if m.role == "veto" and not m.is_gated
+            if _is_ungated_veto(m.role, is_gated=m.is_gated)
         ]
         if ungated:
             ungated_suffix = f" (ungated: {', '.join(ungated)})"
@@ -739,6 +755,13 @@ def _echo_validation_report(report: ModelValidationReport) -> None:
     _echo_evaluation_table(report)
 
 
+def _parse_local_path(raw: str, flag_name: str) -> Path:
+    redacted = redact_urls_in_text(raw)
+    if redacted != raw:
+        raise ModelValidationError(f"{flag_name} must be a local path, not a URL: {redacted}")
+    return Path(raw)
+
+
 @app.command(name="validate-model")
 def validate_model_command(
     config: Path = typer.Option(  # noqa: B008
@@ -747,12 +770,12 @@ def validate_model_command(
         "-c",
         help="Path to validated YAML configuration file.",
     ),
-    model: Path = typer.Option(  # noqa: B008
+    model: str = typer.Option(
         ...,
         "--model",
         help="Path to candidate YOLO ONNX model file.",
     ),
-    val_dir: Path | None = typer.Option(  # noqa: B008
+    val_dir: str | None = typer.Option(
         None,
         "--val-dir",
         help=(
@@ -779,10 +802,12 @@ def validate_model_command(
     """Validate a candidate ONNX model against the CPU runtime contract."""
     app_config = _load_app_config(config)
     try:
+        model_path = _parse_local_path(model, "--model")
+        val_path = _parse_local_path(val_dir, "--val-dir") if val_dir is not None else None
         report = validate_model(
             app_config,
-            model,
-            val_dir=val_dir,
+            model_path,
+            val_dir=val_path,
             min_veto_recall=min_veto_recall,
             warmup=warmup,
             benchmark_runs=benchmark_runs,

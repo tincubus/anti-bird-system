@@ -310,19 +310,31 @@ def test_validate_model_rejects_non_finite_output_and_out_of_bounds_classes(
     with pytest.raises(ModelValidationError, match="out of range"):
         validate_model(cfg, small_path)
 
-    # Realistic canonical models with too few classes and many anchors must NOT flip to transposed.
-    for shape in [(1, 6, 8400), (1, 5, 525)]:
-        canonical_oob_path = write_constant_yolo_model(
+    # Realistic canonical AND transposed models with too few features and many anchors must NOT
+    # silently flip layout and pass.
+    for shape, expected_layout in [
+        ((1, 6, 8400), "appears to be canonical"),
+        ((1, 5, 525), "appears to be canonical"),
+        ((1, 3, 8400), "appears to be canonical"),
+        ((1, 8400, 6), "appears to be transposed"),
+        ((1, 525, 5), "appears to be transposed"),
+        ((1, 8400, 3), "appears to be transposed"),
+    ]:
+        oob_path = write_constant_yolo_model(
             tmp_path / f"oob_{shape[1]}x{shape[2]}.onnx",
             np.zeros(shape, dtype=np.float32),
             input_size=64,
         )
-        with pytest.raises(ModelValidationError, match="appears to be canonical"):
-            validate_model(cfg, canonical_oob_path, warmup=0, benchmark_runs=1)
+        with pytest.raises(ModelValidationError, match=expected_layout):
+            validate_model(cfg, oob_path, warmup=0, benchmark_runs=1)
 
-    # Missing model file.
-    with pytest.raises(ModelValidationError, match="not found"):
-        validate_model(cfg, tmp_path / "missing.onnx")
+    # Missing model file with embedded URL credentials must redact secrets even after Path
+    # collapses "//" to "/" and must clear __cause__.
+    with pytest.raises(ModelValidationError, match="not found") as exc_info:
+        validate_model(cfg, Path("rtsp://myuser:super-secret@192.168.1.5/model.onnx"))
+    assert "super-secret" not in str(exc_info.value)
+    assert "myuser" not in str(exc_info.value)
+    assert exc_info.value.__cause__ is None
 
 
 def test_validate_model_enforces_app_config_label_checks_when_model_path_omitted(
@@ -884,3 +896,117 @@ def test_validate_model_cli_never_imports_torch_or_ultralytics(tmp_path: Path) -
     )
     proc = subprocess.run([sys.executable, "-c", code], check=False, capture_output=True, text=True)
     assert proc.returncode == 0, proc.stderr or proc.stdout
+
+
+def test_cli_validate_model_redacts_urls_and_handles_zero_gated_or_zero_gt_states(
+    tmp_path: Path,
+) -> None:
+    model_path, val_dir = _write_veto_recall_fixture(tmp_path, "gate_states.onnx")
+    cfg_path = _write_config(tmp_path)
+
+    # Credentialed URL passed as --model or --val-dir must be redacted before Path normalization.
+    bad_model = CliRunner().invoke(
+        app,
+        [
+            "validate-model",
+            "--config",
+            str(cfg_path),
+            "--model",
+            "rtsp://camuser:top-secret@192.168.1.9/model.onnx",
+        ],
+    )
+    assert bad_model.exit_code == 1
+    assert "top-secret" not in bad_model.output
+    assert "camuser" not in bad_model.output
+    assert "rtsp://***:***@" in bad_model.output
+
+    bad_val = CliRunner().invoke(
+        app,
+        [
+            "validate-model",
+            "--config",
+            str(cfg_path),
+            "--model",
+            str(model_path),
+            "--val-dir",
+            "rtsp://camuser:top-secret@192.168.1.9/val",
+        ],
+    )
+    assert bad_val.exit_code == 1
+    assert "top-secret" not in bad_val.output
+    assert "camuser" not in bad_val.output
+    assert "rtsp://***:***@" in bad_val.output
+
+    # safety_veto.enabled: false with overlapping veto_labels still gates fail-safely.
+    disabled_overlap_cfg = tmp_path / "disabled_overlap.yaml"
+    disabled_overlap_cfg.write_text(
+        _BASE_CONFIG_YAML.replace("enabled: true", "enabled: false"),
+        encoding="utf-8",
+    )
+    disabled_fail = CliRunner().invoke(
+        app,
+        [
+            "validate-model",
+            "--config",
+            str(disabled_overlap_cfg),
+            "--model",
+            str(model_path),
+            "--val-dir",
+            str(val_dir),
+            "--warmup",
+            "0",
+            "--benchmark-runs",
+            "1",
+        ],
+    )
+    assert disabled_fail.exit_code == 1
+    assert "person" in disabled_fail.output
+
+    # safety_veto.enabled: false with empty veto_class_ids prints NOT ENFORCED instead of PASS.
+    no_gated_yaml = _BASE_CONFIG_YAML.replace("enabled: true", "enabled: false").replace(
+        "  veto_class_ids:\n    1: person\n    2: cat\n",
+        "  veto_class_ids: {}\n",
+    )
+    no_gated_cfg = tmp_path / "no_gated.yaml"
+    no_gated_cfg.write_text(no_gated_yaml, encoding="utf-8")
+    bg_dir = tmp_path / "bg_only"
+    _write_image(bg_dir / "bg.png")
+    _write_label(bg_dir / "bg.txt", "")
+    not_enforced = CliRunner().invoke(
+        app,
+        [
+            "validate-model",
+            "--config",
+            str(no_gated_cfg),
+            "--model",
+            str(model_path),
+            "--val-dir",
+            str(bg_dir),
+            "--warmup",
+            "0",
+            "--benchmark-runs",
+            "1",
+        ],
+    )
+    assert not_enforced.exit_code == 0, not_enforced.output
+    assert "NOT ENFORCED" in not_enforced.output
+
+    # Gated classes configured, but 0 gated GT instances in dataset -> explicit PASS note.
+    zero_gt_result = CliRunner().invoke(
+        app,
+        [
+            "validate-model",
+            "--config",
+            str(cfg_path),
+            "--model",
+            str(model_path),
+            "--val-dir",
+            str(bg_dir),
+            "--warmup",
+            "0",
+            "--benchmark-runs",
+            "1",
+        ],
+    )
+    assert zero_gt_result.exit_code == 0, zero_gt_result.output
+    assert "0 gated classes present in dataset" in zero_gt_result.output
