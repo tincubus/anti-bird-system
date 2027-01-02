@@ -662,7 +662,7 @@ def _format_class_map(class_map: Mapping[int, str]) -> str:
     return ", ".join(f"{class_id}: {label}" for class_id, label in sorted(class_map.items()))
 
 
-_URL_PREFIX_RE = re.compile(r"(?i)\A[a-z][a-z0-9+.-]+:(?://?|[^\s]*@)")
+_URL_PREFIX_RE = re.compile(r"(?i)\A[a-z][a-z0-9+.-]+:(?://?|[^/]*@)")
 
 
 def _format_class_role(role: ClassRole, *, is_gated: bool) -> str:
@@ -765,7 +765,10 @@ def _echo_validation_report(report: ModelValidationReport, app_config: AppConfig
 
 
 def _parse_local_path(raw: str, flag_name: str) -> Path:
-    if _URL_PREFIX_RE.match(raw.strip()):
+    stripped = raw.strip()
+    if not stripped:
+        raise ValueError(f"{flag_name} must not be blank.")
+    if _URL_PREFIX_RE.match(stripped):
         raise ValueError(f"{flag_name} must be a local path, not a URL.")
     return Path(raw)
 
@@ -898,7 +901,11 @@ def export_dataset_command(
     app_config = _load_app_config(config)
     try:
         output_path = _parse_local_path(output, "--output")
-        if output.strip().endswith(("/", "\\")) and is_archive_path(output_path):
+        stripped_output = output.strip()
+        trimmed = stripped_output
+        while trimmed.endswith(("/", "\\", "/.", "\\.")):
+            trimmed = trimmed[:-2] if trimmed.endswith(("/.", "\\.")) else trimmed[:-1]
+        if trimmed != stripped_output and is_archive_path(Path(trimmed)):
             raise DatasetExportError("Archive output path must not end with a path separator.")
         report = export_dataset(
             app_config,

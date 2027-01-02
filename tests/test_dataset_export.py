@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import stat
 import subprocess
 import sys
@@ -167,9 +168,20 @@ def test_export_dataset_directory_layout_and_data_yaml(tmp_path: Path) -> None:
     )
 
     assert result.exit_code == 0, result.output
-    assert stat.S_IMODE(out_dir.stat().st_mode) == 0o755
+    umask = os.umask(0o077)
+    os.umask(umask)
+    expected_dir_mode = 0o777 & ~umask
+    expected_file_mode = 0o666 & ~umask
+    assert stat.S_IMODE(out_dir.stat().st_mode) == expected_dir_mode
     data_yaml_path = out_dir / "data.yaml"
     assert data_yaml_path.is_file()
+    assert stat.S_IMODE(data_yaml_path.stat().st_mode) == expected_file_mode
+    for sub in ("images", "images/train", "images/val", "labels", "labels/train", "labels/val"):
+        assert stat.S_IMODE((out_dir / sub).stat().st_mode) == expected_dir_mode
+    for file_path in (out_dir / "images" / "train").iterdir():
+        assert stat.S_IMODE(file_path.stat().st_mode) == expected_file_mode
+    for file_path in (out_dir / "labels" / "train").iterdir():
+        assert stat.S_IMODE(file_path.stat().st_mode) == expected_file_mode
     descriptor = yaml.safe_load(data_yaml_path.read_text(encoding="utf-8"))
     assert descriptor == {
         "path": ".",
@@ -225,7 +237,9 @@ def test_export_dataset_archive_layout_and_determinism(tmp_path: Path, suffix: s
     assert res_b.exit_code == 0, res_b.output
     assert "(archive)" in res_a.stdout
     assert archive_a.read_bytes() == archive_b.read_bytes()
-    assert stat.S_IMODE(archive_a.stat().st_mode) == 0o644
+    umask = os.umask(0o077)
+    os.umask(umask)
+    assert stat.S_IMODE(archive_a.stat().st_mode) == (0o666 & ~umask)
 
     with tarfile.open(archive_a, "r:gz") as tf:
         members = tf.getmembers()
@@ -284,6 +298,7 @@ def test_export_dataset_archive_failure_preserves_existing_archive(tmp_path: Pat
     assert result.exit_code != 0
     assert archive_path.read_bytes() == sentinel
     assert not list(tmp_path.glob(".tmp_export_*"))
+    assert not list(tmp_path.glob(".tmp_labels_*"))
 
 
 def test_export_dataset_reproducible_seeded_split_and_small_n(tmp_path: Path) -> None:
@@ -809,50 +824,71 @@ def test_export_dataset_dot_dir_and_edge_output_errors(
     store = _make_store(config)
     _save_sample(store, category=SampleCategory.TRIGGER, detections=[_det("bird")], second=1)
 
-    # Path(".") into an empty working directory succeeds with mode 0o755.
+    # Path(".") into an empty 0o700 working directory succeeds without widening its permissions.
     empty_cwd = tmp_path / "empty_cwd"
-    empty_cwd.mkdir()
+    empty_cwd.mkdir(mode=0o700)
+    os.chmod(empty_cwd, 0o700)
     monkeypatch.chdir(empty_cwd)
     report = export_dataset(config, Path("."))
     assert report.output_path == empty_cwd.resolve()
     assert (empty_cwd / "data.yaml").is_file()
-    assert stat.S_IMODE(empty_cwd.stat().st_mode) == 0o755
+    assert stat.S_IMODE(empty_cwd.stat().st_mode) == 0o700
 
     # Path(".") into non-empty working directory fails clearly (not "filesystem root").
     with pytest.raises(DatasetExportError, match="empty"):
         export_dataset(config, Path("."))
 
-    # Trailing slash on archive path rejected in CLI.
+    # Blank --output "" and whitespace-only rejected before Path("") becomes ".".
     runner = CliRunner()
-    res_slash = runner.invoke(
-        app,
-        [
-            "export-dataset",
-            "--config",
-            str(cfg_path),
-            "--output",
-            f"{tmp_path}/slash.tar.gz/",
-        ],
-    )
-    assert res_slash.exit_code != 0
-    assert "path separator" in res_slash.stderr.lower()
-    assert not (tmp_path / "slash.tar.gz").exists()
+    for blank_output in ("", "   "):
+        res_blank = runner.invoke(
+            app,
+            ["export-dataset", "--config", str(cfg_path), "--output", blank_output],
+        )
+        assert res_blank.exit_code != 0
+        assert "blank" in res_blank.stderr.lower()
 
-    # Slashless URL with credentials rejected without leaking secret.
-    res_slashless = runner.invoke(
+    # Trailing slash, backslash, or /. on archive path rejected in CLI.
+    for bad_archive in (
+        f"{tmp_path}/slash.tar.gz/",
+        f"{tmp_path}/backslash.tar.gz\\",
+        f"{tmp_path}/dot.tar.gz/.",
+    ):
+        res_slash = runner.invoke(
+            app,
+            ["export-dataset", "--config", str(cfg_path), "--output", bad_archive],
+        )
+        assert res_slash.exit_code != 0
+        assert "path separator" in res_slash.stderr.lower()
+    assert not (tmp_path / "slash.tar.gz").exists()
+    assert not (tmp_path / "backslash.tar.gz").exists()
+    assert not (tmp_path / "dot.tar.gz").exists()
+
+    # Slashless URL with credentials (including whitespace before @) rejected without leaking.
+    for bad_url in (
+        "http:alice:hunter2@example.com/export.tar.gz",
+        "http:a b:hunter2@example.com/export.tar.gz",
+    ):
+        res_slashless = runner.invoke(
+            app,
+            ["export-dataset", "--config", str(cfg_path), "--output", bad_url],
+        )
+        assert res_slashless.exit_code != 0
+        assert "local path" in res_slashless.stderr.lower()
+        assert "hunter2" not in res_slashless.output
+        assert "example.com" not in res_slashless.output
+
+    # Relative path with ':' and '@' after '/' is a valid local path, not a URL.
+    tricky_rel = Path("backup:2027/user@host/out")
+    tricky_base = tmp_path / "rel_cwd"
+    tricky_base.mkdir()
+    monkeypatch.chdir(tricky_base)
+    res_tricky = runner.invoke(
         app,
-        [
-            "export-dataset",
-            "--config",
-            str(cfg_path),
-            "--output",
-            "http:alice:hunter2@example.com/export.tar.gz",
-        ],
+        ["export-dataset", "--config", str(cfg_path), "--output", str(tricky_rel)],
     )
-    assert res_slashless.exit_code != 0
-    assert "local path" in res_slashless.stderr.lower()
-    assert "hunter2" not in res_slashless.output
-    assert "example.com" not in res_slashless.output
+    assert res_tricky.exit_code == 0, res_tricky.output
+    assert (tricky_base / tricky_rel / "data.yaml").is_file()
 
     # Overflow val_ratio raises DatasetExportError cleanly.
     with pytest.raises(DatasetExportError, match="val_ratio"):
@@ -863,6 +899,68 @@ def test_export_dataset_dot_dir_and_edge_output_errors(
     file_parent.write_bytes(b"block")
     with pytest.raises(DatasetExportError, match="parent directory"):
         export_dataset(config, file_parent / "dataset.tar.gz")
+
+
+def test_export_dataset_respects_restrictive_umask_and_rejects_corrupt_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg_path = _write_config(tmp_path)
+    config = load_config(cfg_path)
+    store = _make_store(config)
+    sample = _save_sample(
+        store,
+        category=SampleCategory.TRIGGER,
+        detections=[_det("bird")],
+        second=1,
+    )
+
+    old_umask = os.umask(0o077)
+    try:
+        out_dir = tmp_path / "private_dir"
+        archive_path = tmp_path / "private.tar.gz"
+        export_dataset(config, out_dir)
+        export_dataset(config, archive_path)
+        assert stat.S_IMODE(out_dir.stat().st_mode) == 0o700
+        assert stat.S_IMODE((out_dir / "data.yaml").stat().st_mode) == 0o600
+        assert stat.S_IMODE((out_dir / "images").stat().st_mode) == 0o700
+        assert stat.S_IMODE(archive_path.stat().st_mode) == 0o600
+    finally:
+        os.umask(old_umask)
+
+    # Rollback when moving entries into an existing empty directory fails mid-way.
+    empty_dest = tmp_path / "rollback_dest"
+    empty_dest.mkdir()
+    real_replace = os.replace
+    calls = 0
+
+    def _fail_second_move(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
+        nonlocal calls
+        if Path(dst).parent == empty_dest:
+            calls += 1
+            if calls == 2:
+                raise OSError("simulated mid-commit failure")
+        real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", _fail_second_move)
+    with pytest.raises(OSError, match="simulated mid-commit failure"):
+        export_dataset(config, empty_dest)
+    assert list(empty_dest.iterdir()) == []
+    assert not list(tmp_path.glob(".tmp_export_*"))
+    monkeypatch.undo()
+
+    # Over-length integer class_id (>4300 digits) raises DatasetExportError cleanly.
+    label_path = config.training_samples.directory / sample.label_filename
+    original_label = label_path.read_bytes()
+    label_path.write_text(f"{'9' * 4500} 0.5 0.5 0.5 0.5\n", encoding="utf-8")
+    with pytest.raises(DatasetExportError, match="Malformed YOLO class ID"):
+        export_dataset(config, tmp_path / "huge_cid_out")
+    label_path.write_bytes(original_label)
+
+    # 0-byte JPEG raises DatasetExportError cleanly.
+    img_path = config.training_samples.directory / sample.image_filename
+    img_path.write_bytes(b"")
+    with pytest.raises(DatasetExportError, match="Empty JPEG image"):
+        export_dataset(config, tmp_path / "empty_jpg_out")
 
 
 def test_export_dataset_archive_preserves_hard_negative_empty_txt_and_sample_id_sort(
