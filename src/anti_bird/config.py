@@ -556,8 +556,7 @@ class AppConfig(_StrictModel):
     def _validate_zone_override_path(cls, value: object) -> Path:
         return _validate_non_blank_path(value, "zone_override_path")
 
-    @model_validator(mode="after")
-    def _sync_and_validate_detector_labels(self) -> AppConfig:
+    def _validate_detector_labels(self) -> AppConfig:
         safety_veto = self.safety_veto
         if (
             "veto_class_ids" in self.detector.model_fields_set
@@ -593,11 +592,22 @@ class AppConfig(_StrictModel):
             )
         return self
 
+    @model_validator(mode="after")
+    def _sync_and_validate_detector_labels(self) -> AppConfig:
+        return self._validate_detector_labels()
+
     def with_veto_disabled(self) -> AppConfig:
         """Return a copy of this configuration with Safety Veto disabled."""
         return self.model_copy(
             update={"safety_veto": self.safety_veto.model_copy(update={"enabled": False})}
         )
+
+    def with_model_path(self, model_path: Path) -> AppConfig:
+        """Return a copy targeting model_path with bird/Safety Veto label checks enforced."""
+        updated = self.model_copy(
+            update={"detector": self.detector.model_copy(update={"model_path": model_path})}
+        )
+        return updated._validate_detector_labels()
 
 
 def format_validation_error(exc: ValidationError) -> str:
