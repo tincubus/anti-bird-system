@@ -1156,6 +1156,20 @@ def test_load_config_resolves_zone_override_path_and_preserves_leaf_symlink(
     assert cfg.zone_override_path == broken_link
     assert cfg.zone_override_path.is_symlink()
 
+    # Intermediate directory symlinks with ".." resolve per OS semantics while keeping leaf link.
+    real_sub = tmp_path / "data" / "sub"
+    real_sub.mkdir(parents=True)
+    dir_link = tmp_path / "link_to_sub"
+    dir_link.symlink_to(real_sub)
+    target_in_data = tmp_path / "data" / "leaf_override.yaml"
+    raw_nested = _valid_raw_config()
+    raw_nested["zone_override_path"] = "link_to_sub/../leaf_override.yaml"
+    nested_cfg = load_config(
+        _write_yaml(tmp_path / "nested.yaml", raw_nested),
+        apply_override=False,
+    )
+    assert nested_cfg.zone_override_path == target_in_data.resolve()
+
 
 @pytest.mark.parametrize("bad_path", ["", "   ", True, 123, None])
 def test_load_config_rejects_invalid_zone_override_path(

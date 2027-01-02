@@ -26,6 +26,13 @@ from anti_bird.secrets import redact_urls_in_text
 
 _MAX_OVERRIDE_BYTES = 64 * 1024
 _ALLOWED_LOC_SEGMENTS = frozenset({"protected_zone", "normalized", "vertices", "x", "y"})
+_KNOWN_YAML_PROBLEMS = frozenset(
+    {
+        "duplicate mapping key",
+        "unhashable mapping key",
+        "YAML aliases are not allowed",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -54,12 +61,33 @@ class ZoneOverrideError(ValueError):
         self.issues: tuple[ZoneOverrideIssue, ...] = tuple(issues)
 
 
-class _UniqueKeySafeLoader(yaml.SafeLoader):
-    """YAML SafeLoader that rejects duplicate keys in any mapping."""
+def _single_issue_error(
+    code: str,
+    message: str,
+    *,
+    field: str = "",
+) -> ZoneOverrideError:
+    return ZoneOverrideError(
+        message,
+        issues=(ZoneOverrideIssue(field=field, code=code, message=message),),
+    )
+
+
+class _StrictOverrideLoader(yaml.SafeLoader):
+    """YAML SafeLoader that rejects duplicate mapping keys and YAML aliases."""
+
+    def compose_node(self, parent: yaml.Node | None, index: Any) -> yaml.Node:
+        if self.check_event(yaml.AliasEvent):
+            event = self.peek_event()  # type: ignore[no-untyped-call]
+            raise yaml.constructor.ConstructorError(
+                problem="YAML aliases are not allowed",
+                problem_mark=event.start_mark,
+            )
+        return super().compose_node(parent, index)
 
 
 def _construct_unique_mapping(
-    loader: _UniqueKeySafeLoader,
+    loader: _StrictOverrideLoader,
     node: yaml.MappingNode,
     deep: bool = False,
 ) -> dict[Any, Any]:
@@ -82,7 +110,7 @@ def _construct_unique_mapping(
     return mapping
 
 
-_UniqueKeySafeLoader.add_constructor(
+_StrictOverrideLoader.add_constructor(
     yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG,
     _construct_unique_mapping,
 )
@@ -118,13 +146,25 @@ def format_zone_yaml(zone: ProtectedZoneConfig) -> str:
     return yaml.safe_dump(payload, sort_keys=False)
 
 
+def _is_vertex_index_segment(loc: tuple[int | str, ...], index: int, segment: object) -> bool:
+    return (
+        index == 2
+        and len(loc) >= 3
+        and loc[0] == "protected_zone"
+        and loc[1] == "vertices"
+        and isinstance(segment, int)
+        and not isinstance(segment, bool)
+        and segment >= 0
+    )
+
+
 def _sanitize_loc(loc: tuple[int | str, ...], *, redact_last: bool) -> str:
     parts: list[str] = []
     last_index = len(loc) - 1
     for index, segment in enumerate(loc):
         if redact_last and index == last_index:
             parts.append("<unknown>")
-        elif isinstance(segment, int) and not isinstance(segment, bool) and segment >= 0:
+        elif _is_vertex_index_segment(loc, index, segment):
             parts.append(str(segment))
         elif isinstance(segment, str) and segment in _ALLOWED_LOC_SEGMENTS:
             parts.append(segment)
@@ -133,7 +173,23 @@ def _sanitize_loc(loc: tuple[int | str, ...], *, redact_last: bool) -> str:
     return ".".join(parts)
 
 
-def _issues_from_validation_error(exc: ValidationError) -> tuple[ZoneOverrideIssue, ...]:
+def _raw_vertex_count(payload: object) -> int | None:
+    if not isinstance(payload, Mapping):
+        return None
+    zone = payload.get("protected_zone")
+    if not isinstance(zone, Mapping):
+        return None
+    vertices = zone.get("vertices")
+    if isinstance(vertices, Sequence) and not isinstance(vertices, (str, bytes, bytearray)):
+        return len(vertices)
+    return None
+
+
+def _issues_from_validation_error(
+    exc: ValidationError,
+    *,
+    vertex_count: int | None,
+) -> tuple[ZoneOverrideIssue, ...]:
     raw_errors = exc.errors(include_input=False)
     has_vertex_item_error = any(
         len(error["loc"]) >= 3
@@ -141,17 +197,14 @@ def _issues_from_validation_error(exc: ValidationError) -> tuple[ZoneOverrideIss
         and error["loc"][1] == "vertices"
         for error in raw_errors
     )
+    suppress_too_short = has_vertex_item_error and vertex_count is not None and vertex_count >= 3
     issues: list[ZoneOverrideIssue] = []
     for error in raw_errors:
         loc = error["loc"]
         err_type = error["type"]
-        if (
-            has_vertex_item_error
-            and err_type == "too_short"
-            and loc == ("protected_zone", "vertices")
-        ):
+        if suppress_too_short and err_type == "too_short" and loc == ("protected_zone", "vertices"):
             continue
-        field = _sanitize_loc(loc, redact_last=(err_type == "extra_forbidden"))
+        field = _sanitize_loc(loc, redact_last=(err_type in {"extra_forbidden", "invalid_key"}))
         message = redact_urls_in_text(error["msg"])
         issues.append(ZoneOverrideIssue(field=field, code=err_type, message=message))
     return tuple(issues)
@@ -169,7 +222,7 @@ def _validate_override_payload(payload: object) -> ProtectedZoneConfig:
     try:
         override_config = ZoneOverrideConfig.model_validate(payload)
     except ValidationError as exc:
-        issues = _issues_from_validation_error(exc)
+        issues = _issues_from_validation_error(exc, vertex_count=_raw_vertex_count(payload))
         raise ZoneOverrideError(
             f"Invalid Zone Override: {_format_issues(issues)}",
             issues=issues,
@@ -177,14 +230,25 @@ def _validate_override_payload(payload: object) -> ProtectedZoneConfig:
     return override_config.protected_zone
 
 
+def _format_override_yaml_error(exc: yaml.YAMLError) -> str:
+    if (
+        isinstance(exc, yaml.constructor.ConstructorError)
+        and exc.problem in _KNOWN_YAML_PROBLEMS
+        and exc.problem_mark is not None
+    ):
+        line = exc.problem_mark.line + 1
+        column = exc.problem_mark.column + 1
+        return f"Invalid YAML ({exc.problem} at line {line}, column {column})."
+    return format_yaml_error(exc)
+
+
 def _normalize_vertex_inputs(vertices: object) -> list[object]:
     if not isinstance(vertices, Sequence) or isinstance(vertices, (str, bytes, bytearray)):
-        issue = ZoneOverrideIssue(
+        raise _single_issue_error(
+            "sequence_type",
+            "Invalid Zone Override: vertices must be a sequence.",
             field="protected_zone.vertices",
-            code="sequence_type",
-            message="vertices must be a sequence.",
         )
-        raise ZoneOverrideError(f"Invalid Zone Override: {issue.message}", issues=(issue,))
     normalized: list[object] = []
     for vertex in vertices:
         if isinstance(vertex, (Point, PointConfig)):
@@ -209,84 +273,64 @@ def _fsync_directory(directory: Path) -> None:
         os.close(dir_fd)
 
 
-def _read_regular_file_bounded(path: Path) -> bytes | None:
-    """Open path once without blocking on FIFOs, verify regular file, and cap read size."""
+def _open_override_fd(path: Path) -> int | None:
     open_flags = os.O_RDONLY
     if hasattr(os, "O_NONBLOCK"):
         open_flags |= os.O_NONBLOCK
     if hasattr(os, "O_CLOEXEC"):
         open_flags |= os.O_CLOEXEC
 
-    try:
-        fd = os.open(path, open_flags)
-    except FileNotFoundError:
+    for attempt in range(2):
         try:
-            entry_stat = os.lstat(path)
+            return os.open(path, open_flags)
         except FileNotFoundError:
-            return None
-        except (OSError, ValueError):
-            raise ZoneOverrideError(
-                "Zone Override file could not be accessed.",
-                issues=(
-                    ZoneOverrideIssue(
-                        field="",
-                        code="access_error",
-                        message="Zone Override file could not be accessed.",
-                    ),
-                ),
+            try:
+                entry_stat = os.lstat(path)
+            except FileNotFoundError:
+                return None
+            except (OSError, ValueError):
+                raise _single_issue_error(
+                    "access_error", "Zone Override file could not be accessed."
+                ) from None
+            if stat.S_ISLNK(entry_stat.st_mode):
+                raise _single_issue_error(
+                    "broken_symlink", "Zone Override file is a broken symlink."
+                ) from None
+            if attempt == 1:
+                raise _single_issue_error(
+                    "access_error", "Zone Override file could not be accessed."
+                ) from None
+        except ValueError:
+            raise _single_issue_error("invalid_path", "Zone Override path is invalid.") from None
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise _single_issue_error(
+                    "symlink_loop", "Zone Override symlink loop detected."
+                ) from None
+            if exc.errno == errno.EISDIR:
+                raise _single_issue_error(
+                    "not_regular_file", "Zone Override path must be a regular file."
+                ) from None
+            raise _single_issue_error(
+                "read_error", "Zone Override file could not be read."
             ) from None
-        if stat.S_ISLNK(entry_stat.st_mode):
-            raise ZoneOverrideError(
-                "Zone Override file is a broken symlink.",
-                issues=(
-                    ZoneOverrideIssue(
-                        field="",
-                        code="broken_symlink",
-                        message="Zone Override file is a broken symlink.",
-                    ),
-                ),
-            ) from None
-        return None
-    except ValueError:
-        raise ZoneOverrideError(
-            "Zone Override path is invalid.",
-            issues=(
-                ZoneOverrideIssue(
-                    field="",
-                    code="invalid_path",
-                    message="Zone Override path is invalid.",
-                ),
-            ),
-        ) from None
-    except OSError as exc:
-        if exc.errno == errno.ELOOP:
-            message = "Zone Override symlink loop detected."
-            code = "symlink_loop"
-        elif exc.errno == errno.EISDIR:
-            message = "Zone Override path must be a regular file."
-            code = "not_regular_file"
-        else:
-            message = "Zone Override file could not be read."
-            code = "read_error"
-        raise ZoneOverrideError(
-            message,
-            issues=(ZoneOverrideIssue(field="", code=code, message=message),),
-        ) from None
+    raise _single_issue_error("access_error", "Zone Override file could not be accessed.")
 
+
+def _read_regular_file_bounded(path: Path) -> bytes | None:
+    """Open path once without blocking on FIFOs, verify regular file, and cap read size."""
+    fd = _open_override_fd(path)
+    if fd is None:
+        return None
+    too_large_msg = f"Zone Override file exceeds maximum size ({_MAX_OVERRIDE_BYTES} bytes)."
     try:
         file_stat = os.fstat(fd)
         if not stat.S_ISREG(file_stat.st_mode):
-            message = "Zone Override path must be a regular file."
-            raise ZoneOverrideError(
-                message,
-                issues=(ZoneOverrideIssue(field="", code="not_regular_file", message=message),),
+            raise _single_issue_error(
+                "not_regular_file", "Zone Override path must be a regular file."
             )
         if file_stat.st_size > _MAX_OVERRIDE_BYTES:
-            message = f"Zone Override file exceeds maximum size ({_MAX_OVERRIDE_BYTES} bytes)."
-            raise ZoneOverrideError(
-                message,
-                issues=(ZoneOverrideIssue(field="", code="file_too_large", message=message),),
-            )
+            raise _single_issue_error("file_too_large", too_large_msg)
         chunks: list[bytes] = []
         total = 0
         while True:
@@ -296,20 +340,10 @@ def _read_regular_file_bounded(path: Path) -> bytes | None:
             chunks.append(chunk)
             total += len(chunk)
             if total > _MAX_OVERRIDE_BYTES:
-                message = (
-                    f"Zone Override file exceeds maximum size ({_MAX_OVERRIDE_BYTES} bytes)."
-                )
-                raise ZoneOverrideError(
-                    message,
-                    issues=(ZoneOverrideIssue(field="", code="file_too_large", message=message),),
-                )
+                raise _single_issue_error("file_too_large", too_large_msg)
         return b"".join(chunks)
     except OSError:
-        message = "Zone Override file could not be read."
-        raise ZoneOverrideError(
-            message,
-            issues=(ZoneOverrideIssue(field="", code="read_error", message=message),),
-        ) from None
+        raise _single_issue_error("read_error", "Zone Override file could not be read.") from None
     finally:
         os.close(fd)
 
@@ -338,7 +372,7 @@ class ZoneOverrideStore:
         return self._base_zone
 
     def is_active(self) -> bool:
-        """Return True if a Zone Override path entry (including a symlink) exists on disk."""
+        """Return True if a Zone Override entry exists or cannot be inspected safely."""
         try:
             os.lstat(self._override_path)
         except FileNotFoundError:
@@ -356,38 +390,31 @@ class ZoneOverrideStore:
         try:
             raw_text = raw_bytes.decode("utf-8")
         except UnicodeDecodeError:
-            message = "Zone Override file is not valid UTF-8."
-            raise ZoneOverrideError(
-                message,
-                issues=(ZoneOverrideIssue(field="", code="invalid_utf8", message=message),),
+            raise _single_issue_error(
+                "invalid_utf8", "Zone Override file is not valid UTF-8."
             ) from None
 
         try:
-            parsed = yaml.load(raw_text, Loader=_UniqueKeySafeLoader)
+            parsed = yaml.load(raw_text, Loader=_StrictOverrideLoader)
         except yaml.YAMLError as exc:
-            detail = format_yaml_error(exc)
+            detail = _format_override_yaml_error(exc)
             raise ZoneOverrideError(
                 f"Invalid Zone Override: {detail}",
                 issues=(ZoneOverrideIssue(field="", code="yaml_syntax", message=detail),),
             ) from None
         except RecursionError:
-            message = "YAML nesting is too deep."
+            detail = "YAML nesting is too deep."
             raise ZoneOverrideError(
-                f"Invalid Zone Override: {message}",
-                issues=(ZoneOverrideIssue(field="", code="yaml_depth", message=message),),
+                f"Invalid Zone Override: {detail}",
+                issues=(ZoneOverrideIssue(field="", code="yaml_depth", message=detail),),
             ) from None
         except (ValueError, KeyError, AttributeError):
-            message = "Invalid Zone Override YAML value."
-            raise ZoneOverrideError(
-                message,
-                issues=(ZoneOverrideIssue(field="", code="yaml_value", message=message),),
-            ) from None
+            raise _single_issue_error("yaml_value", "Invalid Zone Override YAML value.") from None
 
         if not isinstance(parsed, dict):
-            message = "Zone Override file must contain a YAML mapping at the root."
-            raise ZoneOverrideError(
-                message,
-                issues=(ZoneOverrideIssue(field="", code="mapping_type", message=message),),
+            raise _single_issue_error(
+                "mapping_type",
+                "Zone Override file must contain a YAML mapping at the root.",
             )
 
         return _validate_override_payload(parsed)
@@ -421,17 +448,21 @@ class ZoneOverrideStore:
                 os.fsync(tmp_file.fileno())
             os.replace(tmp_path, self._override_path)
             tmp_path = None
-            _fsync_directory(parent)
         except (OSError, ValueError):
-            message = "Failed to write Zone Override file."
-            raise ZoneOverrideError(
-                message,
-                issues=(ZoneOverrideIssue(field="", code="write_error", message=message),),
+            raise _single_issue_error(
+                "write_error", "Failed to write Zone Override file."
             ) from None
         finally:
             if tmp_path is not None:
                 with contextlib.suppress(OSError):
                     tmp_path.unlink(missing_ok=True)
+
+        try:
+            _fsync_directory(parent)
+        except OSError:
+            raise _single_issue_error(
+                "sync_error", "Failed to sync Zone Override directory after write."
+            ) from None
 
         return zone
 
@@ -442,17 +473,13 @@ class ZoneOverrideStore:
         except FileNotFoundError:
             return self._base_zone
         except (OSError, ValueError):
-            message = "Failed to remove Zone Override file."
-            raise ZoneOverrideError(
-                message,
-                issues=(ZoneOverrideIssue(field="", code="remove_error", message=message),),
+            raise _single_issue_error(
+                "remove_error", "Failed to remove Zone Override file."
             ) from None
         try:
             _fsync_directory(self._override_path.parent)
         except OSError:
-            message = "Failed to sync Zone Override directory after removal."
-            raise ZoneOverrideError(
-                message,
-                issues=(ZoneOverrideIssue(field="", code="sync_error", message=message),),
+            raise _single_issue_error(
+                "sync_error", "Failed to sync Zone Override directory after removal."
             ) from None
         return self._base_zone

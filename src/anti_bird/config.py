@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import ipaddress
 import math
-import os
 import re
 from datetime import datetime, time
 from pathlib import Path
@@ -56,9 +55,6 @@ class ProtectedZoneConfig(_StrictModel):
     def _validate_normalized_zone(self) -> ProtectedZoneConfig:
         if not self.normalized:
             return self
-        for vertex in self.vertices:
-            if not (0.0 <= vertex.x <= 1.0 and 0.0 <= vertex.y <= 1.0):
-                raise ValueError("Normalized Protected Zone coordinates must be in [0, 1].")
         if self.to_polygon().area() <= _MIN_NORMALIZED_ZONE_AREA:
             raise ValueError(
                 "Normalized Protected Zone polygon must have non-degenerate area (> 1e-9)."
@@ -200,8 +196,10 @@ def _resolve_config_path(raw: Path, base_dir: Path) -> Path:
 def _resolve_override_path(raw: Path, base_dir: Path) -> Path:
     expanded = raw.expanduser()
     joined = expanded if expanded.is_absolute() else base_dir / expanded
-    # Preserve a trailing symlink so broken or directory-targeted symlinks are caught on load.
-    return Path(os.path.abspath(joined))
+    # Resolve intermediate symlinks/.. per OS semantics while keeping any trailing leaf symlink.
+    if joined.name in ("", ".", ".."):
+        return joined.resolve()
+    return joined.parent.resolve() / joined.name
 
 
 class DetectorConfig(_StrictModel):

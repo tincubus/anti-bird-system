@@ -679,6 +679,50 @@ def test_zone_override_structured_errors_redact_unknown_keys_and_suppress_cause(
         assert "MY_URL_PASS_456" not in str(load_exc.value)
         assert "<unknown>" in str(load_exc.value)
 
+    # Numeric and boolean unknown keys are also redacted (never leaked via invalid_key loc).
+    for bad_num_yaml, pin_token in (
+        ("987654: secret\n", "987654"),
+        (
+            "protected_zone:\n"
+            "  5551234: 1\n"
+            "  vertices:\n"
+            "    - {x: 0.1, y: 0.1}\n"
+            "    - {x: 0.8, y: 0.1}\n"
+            "    - {x: 0.8, y: 0.8}\n",
+            "5551234",
+        ),
+        (
+            "protected_zone:\n"
+            "  vertices:\n"
+            "    - {x: 0.1, y: 0.1, 424242: 1}\n"
+            "    - {x: 0.8, y: 0.1}\n"
+            "    - {x: 0.8, y: 0.8}\n",
+            "424242",
+        ),
+    ):
+        store.override_path.write_text(bad_num_yaml, encoding="utf-8")
+        with pytest.raises(ZoneOverrideError) as num_exc:
+            store.load()
+        assert pin_token not in str(num_exc.value)
+        assert "<unknown>" in str(num_exc.value)
+
+    with pytest.raises(ZoneOverrideError) as bool_key_exc:
+        store.save(
+            [
+                {"x": 0.1, "y": 0.1, True: 1},  # type: ignore[dict-item]
+                {"x": 0.8, "y": 0.1},
+                {"x": 0.8, "y": 0.8},
+            ]
+        )
+    assert bool_key_exc.value.issues[0].field == "protected_zone.vertices.0.<unknown>"
+
+    # Genuine < 3 vertices WITH an item error must retain too_short.
+    with pytest.raises(ZoneOverrideError) as short_exc:
+        store.save([{"x": "bad", "y": 0.1}, {"x": 0.8, "y": 0.1}])
+    short_codes = {item.code for item in short_exc.value.issues}
+    assert "too_short" in short_codes
+    assert "value_error" in short_codes
+
 
 def test_zone_override_load_rejects_duplicate_keys_deep_yaml_oversized_fifo_and_nul_path(
     tmp_path: Path,
@@ -693,8 +737,21 @@ def test_zone_override_load_rejects_duplicate_keys_deep_yaml_oversized_fifo_and_
         "  vertices: [{x: 0.2, y: 0.2}, {x: 0.8, y: 0.2}, {x: 0.8, y: 0.8}]\n",
         encoding="utf-8",
     )
-    with pytest.raises(ZoneOverrideError):
+    with pytest.raises(ZoneOverrideError, match="duplicate mapping key"):
         ZoneOverrideStore(override_path=dup_path, base_zone=base).load()
+
+    alias_path = tmp_path / "alias.yaml"
+    alias_path.write_text(
+        "protected_zone:\n"
+        "  vertices:\n"
+        "    - &v {x: 0.1, y: 0.1}\n"
+        "    - *v\n"
+        "    - {x: 0.8, y: 0.8}\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ZoneOverrideError, match="aliases") as alias_exc:
+        ZoneOverrideStore(override_path=alias_path, base_zone=base).load()
+    assert alias_exc.value.__cause__ is None
 
     deep_path = tmp_path / "deep.yaml"
     deep_path.write_text("[" * 1000 + "]" * 1000, encoding="utf-8")
@@ -744,6 +801,16 @@ def test_zone_override_fsyncs_parent_dir_and_suppresses_temp_cleanup_error(
     # Second reset (file already absent) does not needlessly fsync.
     store.reset()
     assert synced_dirs == [tmp_path, tmp_path]
+
+    # Post-commit directory fsync failure reports sync_error (not write_error).
+    def _boom_fsync(_dir: Path) -> None:
+        raise OSError("fsync unsupported")
+
+    monkeypatch.setattr("anti_bird.zone_override._fsync_directory", _boom_fsync)
+    with pytest.raises(ZoneOverrideError, match="sync") as sync_exc:
+        store.save(_valid_norm_vertices())
+    assert sync_exc.value.issues[0].code == "sync_error"
+    assert override_path.is_file()
 
     # Cleanup unlink error in finally must not mask primary ZoneOverrideError.
     def _boom_replace(_src: str | os.PathLike[str], _dst: str | os.PathLike[str]) -> None:
