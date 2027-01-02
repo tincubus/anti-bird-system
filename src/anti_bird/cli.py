@@ -30,6 +30,14 @@ from anti_bird.adapters.tapo_actuator import (
 from anti_bird.annotate import annotate_frame
 from anti_bird.config import AppConfig, format_validation_error, format_yaml_error, load_config
 from anti_bird.domain import DecisionKind, DeterrencePulse, Frame, PulseSegment
+from anti_bird.model_validator import (
+    DEFAULT_BENCHMARK_RUNS,
+    DEFAULT_MIN_VETO_RECALL,
+    DEFAULT_WARMUP_RUNS,
+    ModelValidationError,
+    ModelValidationReport,
+    validate_model,
+)
 from anti_bird.observability import EventKind, JsonlEventSink, SnapshotStore
 from anti_bird.pipeline import DetectionPipeline
 from anti_bird.ports import Clock, DeterrentActuator, FrameSource, ObjectDetector
@@ -635,6 +643,139 @@ def test_deterrent(
 
     typer.echo(f"Deterrence Pulse completed on Tapo plug {host}.")
     typer.echo(f"Segment: ON {resolved_on:.1f}s / OFF {resolved_off:.1f}s")
+
+
+def _format_class_map(class_map: dict[int, str]) -> str:
+    if not class_map:
+        return "none"
+    return ", ".join(f"{class_id}: {label}" for class_id, label in sorted(class_map.items()))
+
+
+def _echo_evaluation_table(report: ModelValidationReport) -> None:
+    evaluation = report.evaluation
+    if evaluation is None:
+        return
+    typer.echo(
+        f"Validation dataset: {redact_urls_in_text(str(evaluation.val_dir))} "
+        f"({evaluation.layout}, {evaluation.images_evaluated} images, "
+        f"IoU >= {evaluation.iou_threshold:.2f})"
+    )
+    label_width = max(len("Class"), *(len(m.label) for m in evaluation.class_metrics))
+    header = (
+        f"  {'Class':<{label_width}}  {'Role':<4}  {'GT':>4}  {'TP':>4}  {'FP':>4}  {'FN':>4}  "
+        f"{'Precision':>9}  {'Recall':>6}  {'F1':>6}"
+    )
+    typer.echo(header)
+    typer.echo("  " + "-" * (len(header) - 2))
+    for metric in evaluation.class_metrics:
+        role = "veto" if metric.is_veto else "bird"
+        precision_str = f"{metric.precision:.3f}" if (metric.tp + metric.fp) > 0 else "n/a"
+        recall_str = f"{metric.recall:.3f}" if metric.gt_count > 0 else "n/a"
+        f1_str = (
+            f"{metric.f1:.3f}"
+            if (metric.tp + metric.fp > 0 or metric.gt_count > 0)
+            else "n/a"
+        )
+        typer.echo(
+            f"  {metric.label:<{label_width}}  {role:<4}  "
+            f"{metric.gt_count:>4}  {metric.tp:>4}  {metric.fp:>4}  {metric.fn:>4}  "
+            f"{precision_str:>9}  {recall_str:>6}  {f1_str:>6}"
+        )
+
+    if evaluation.veto_failures:
+        typer.echo(
+            f"Error: Safety Veto Recall Gate FAILED (threshold {evaluation.min_veto_recall:.3f}):",
+            err=True,
+        )
+        for failure in evaluation.veto_failures:
+            typer.echo(
+                f"  - {failure.label}: recall={failure.recall:.3f} "
+                f"({failure.tp}/{failure.gt_count}, fn={failure.fn}) < {failure.threshold:.3f}",
+                err=True,
+            )
+    else:
+        typer.echo(f"Safety Veto Recall Gate: PASS (threshold {evaluation.min_veto_recall:.3f})")
+
+
+def _echo_validation_report(report: ModelValidationReport) -> None:
+    layout_desc = (
+        "canonical (1, 4+C, N)"
+        if report.contract.output_layout == "canonical"
+        else "transposed (1, N, 4+C)"
+    )
+    typer.echo(f"Model: {redact_urls_in_text(str(report.model_path))}")
+    typer.echo("Contract: PASS")
+    typer.echo(f"Provider: {', '.join(report.contract.providers)}")
+    typer.echo(f"Input: {report.contract.input_type} {list(report.contract.input_shape)}")
+    typer.echo(
+        f"Output: {report.contract.output_type} {list(report.contract.output_shape)} "
+        f"({layout_desc})"
+    )
+    typer.echo(f"Bird class IDs: {_format_class_map(report.bird_class_ids)}")
+    typer.echo(f"Safety Veto class IDs: {_format_class_map(report.veto_class_ids)}")
+    typer.echo(
+        f"CPU Latency ({report.latency.warmup_runs} warmup, "
+        f"{report.latency.benchmark_runs} runs): "
+        f"p50={report.latency.p50_ms:.2f} ms, p95={report.latency.p95_ms:.2f} ms"
+    )
+    _echo_evaluation_table(report)
+
+
+@app.command(name="validate-model")
+def validate_model_command(
+    config: Path = typer.Option(  # noqa: B008
+        ...,
+        "--config",
+        "-c",
+        help="Path to validated YAML configuration file.",
+    ),
+    model: Path = typer.Option(  # noqa: B008
+        ...,
+        "--model",
+        help="Path to candidate YOLO ONNX model file.",
+    ),
+    val_dir: Path | None = typer.Option(  # noqa: B008
+        None,
+        "--val-dir",
+        help=(
+            "Optional labeled YOLO validation directory "
+            "(images/val+labels/val, images/+labels/, or flat)."
+        ),
+    ),
+    min_veto_recall: float = typer.Option(
+        DEFAULT_MIN_VETO_RECALL,
+        "--min-veto-recall",
+        help="Minimum required recall [0.0, 1.0] for each Safety Veto class present in --val-dir.",
+    ),
+    warmup: int = typer.Option(
+        DEFAULT_WARMUP_RUNS,
+        "--warmup",
+        help="Number of unmeasured warm-up inference iterations.",
+    ),
+    benchmark_runs: int = typer.Option(
+        DEFAULT_BENCHMARK_RUNS,
+        "--benchmark-runs",
+        help="Number of timed CPU inference iterations.",
+    ),
+) -> None:
+    """Validate a candidate ONNX model against the CPU runtime contract."""
+    app_config = _load_app_config(config)
+    try:
+        report = validate_model(
+            app_config,
+            model,
+            val_dir=val_dir,
+            min_veto_recall=min_veto_recall,
+            warmup=warmup,
+            benchmark_runs=benchmark_runs,
+        )
+    except (ModelValidationError, OSError, ValueError) as exc:
+        typer.echo(f"Error: {redact_urls_in_text(str(exc))}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    _echo_validation_report(report)
+    if not report.passed:
+        raise typer.Exit(code=1)
 
 
 def main() -> None:

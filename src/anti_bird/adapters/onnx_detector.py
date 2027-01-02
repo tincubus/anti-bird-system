@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 import cv2
 import numpy as np
@@ -17,6 +17,20 @@ from anti_bird.domain import BoundingBox, Detection, Frame
 
 _LETTERBOX_FILL_VALUE = 114
 _CPU_PROVIDER = "CPUExecutionProvider"
+
+OutputLayout = Literal["canonical", "transposed"]
+
+
+@dataclass(frozen=True)
+class OnnxContractInfo:
+    """Validated CPU ONNX model input/output contract metadata."""
+
+    providers: tuple[str, ...]
+    input_type: str
+    input_shape: tuple[int | str | None, ...]
+    output_type: str
+    output_shape: tuple[int, ...]
+    output_layout: OutputLayout
 
 
 @dataclass(frozen=True)
@@ -81,11 +95,11 @@ def _letterbox(
     return batch, meta
 
 
-def _normalize_predictions(
+def _resolve_predictions_layout(
     raw_output: NDArray[np.float32],
     min_features: int,
-) -> NDArray[np.float32]:
-    """Convert YOLO output tensor to shape (num_anchors, 4 + num_classes).
+) -> tuple[NDArray[np.float32], OutputLayout]:
+    """Convert YOLO output tensor to (num_anchors, 4 + num_classes) and report layout.
 
     Supports canonical Ultralytics `(1, 4 + C, N)` and transposed `(1, N, 4 + C)` layouts.
     Uses `min_features = max_class_id + 5` to disambiguate axes: if only one axis can hold
@@ -105,12 +119,21 @@ def _normalize_predictions(
     if not dim1_ok and not dim2_ok:
         raise ValueError("Configured class ID is out of range for ONNX model output size.")
     if dim1_ok and not dim2_ok:
-        predictions = raw_output[0].T
-    elif dim2_ok and not dim1_ok:
-        predictions = raw_output[0]
-    else:
-        predictions = raw_output[0].T if dim1 <= dim2 else raw_output[0]
-    return np.asarray(predictions, dtype=np.float32)
+        return np.asarray(raw_output[0].T, dtype=np.float32), "canonical"
+    if dim2_ok and not dim1_ok:
+        return np.asarray(raw_output[0], dtype=np.float32), "transposed"
+    if dim1 <= dim2:
+        return np.asarray(raw_output[0].T, dtype=np.float32), "canonical"
+    return np.asarray(raw_output[0], dtype=np.float32), "transposed"
+
+
+def _normalize_predictions(
+    raw_output: NDArray[np.float32],
+    min_features: int,
+) -> NDArray[np.float32]:
+    """Convert YOLO output tensor to shape (num_anchors, 4 + num_classes)."""
+    predictions, _layout = _resolve_predictions_layout(raw_output, min_features)
+    return predictions
 
 
 def _nms_indices(
@@ -209,17 +232,32 @@ class OnnxYoloDetector:
         self._class_labels: dict[int, str] = {**config.bird_class_ids, **config.veto_class_ids}
         self._min_features = max(self._class_labels) + 5
 
-    def _run_detection(self, frame: Frame, min_confidence: float) -> tuple[Detection, ...]:
+    def _run_raw_inference(self, frame: Frame) -> tuple[NDArray[np.float32], _LetterboxMeta]:
         input_tensor, meta = _letterbox(frame.image, self._input_size)
         try:
             raw_outputs = self._session.run([self._output_name], {self._input_name: input_tensor})
         except Exception as exc:
             raise ValueError(f"ONNX inference failed ({type(exc).__name__}).") from exc
+        return np.asarray(raw_outputs[0], dtype=np.float32), meta
 
-        predictions = _normalize_predictions(
-            np.asarray(raw_outputs[0], dtype=np.float32),
-            self._min_features,
+    def probe_contract(self, frame: Frame) -> OnnxContractInfo:
+        """Run one forward pass and return validated CPU ONNX contract metadata."""
+        raw_output, _meta = self._run_raw_inference(frame)
+        _predictions, layout = _resolve_predictions_layout(raw_output, self._min_features)
+        input_meta = self._session.get_inputs()[0]
+        output_meta = self._session.get_outputs()[0]
+        return OnnxContractInfo(
+            providers=tuple(str(provider) for provider in self._session.get_providers()),
+            input_type=str(input_meta.type),
+            input_shape=tuple(input_meta.shape),
+            output_type=str(output_meta.type),
+            output_shape=tuple(int(dim) for dim in raw_output.shape),
+            output_layout=layout,
         )
+
+    def _run_detection(self, frame: Frame, min_confidence: float) -> tuple[Detection, ...]:
+        raw_output, meta = self._run_raw_inference(frame)
+        predictions = _normalize_predictions(raw_output, self._min_features)
         candidates_by_label: dict[
             str, tuple[list[tuple[float, float, float, float]], list[float]]
         ] = {}
