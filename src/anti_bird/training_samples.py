@@ -120,9 +120,9 @@ def _parse_iso_timestamp(value: object) -> float | None:
         return None
     try:
         parsed = datetime.fromisoformat(value)
-    except ValueError:
+        ts = _to_utc_datetime(parsed).timestamp()
+    except (ValueError, OverflowError, OSError):
         return None
-    ts = _to_utc_datetime(parsed).timestamp()
     return ts if math.isfinite(ts) else None
 
 
@@ -303,6 +303,16 @@ def _parse_metadata_record(
         isinstance(item, dict) for item in raw_detections
     ):
         raise ValueError("Training Sample detections must be a list of objects.")
+    for item in raw_detections:
+        if "confidence" in item and not _is_finite_number(item["confidence"]):
+            raise ValueError("Training Sample detection confidence must be finite.")
+        raw_box = item.get("box")
+        if raw_box is not None:
+            if not isinstance(raw_box, dict):
+                raise ValueError("Training Sample detection box must be an object.")
+            for coord_key in ("x1", "y1", "x2", "y2"):
+                if coord_key in raw_box and not _is_finite_number(raw_box[coord_key]):
+                    raise ValueError("Training Sample detection box coordinates must be finite.")
 
     record = TrainingSampleRecord(
         sample_id=expected_id,
@@ -757,6 +767,10 @@ class TrainingSampleStore:
                 metadata_filename=f"{sample_id}{_METADATA_SUFFIX}",
             )
             metadata_bytes = _serialize_metadata(record)
+            if len(label_bytes) > _MAX_LABEL_BYTES or len(metadata_bytes) > _MAX_METADATA_BYTES:
+                raise ValueError(
+                    "Training Sample label or metadata exceeds maximum allowed size."
+                )
             new_triplet_bytes = len(image_bytes) + len(label_bytes) + len(metadata_bytes)
             if new_triplet_bytes > max_total_bytes:
                 self._prune_locked(now_ts=now_ts, protected_id=None)
@@ -823,7 +837,7 @@ class TrainingSampleStore:
     def get_image_path(self, sample_id: str) -> Path:
         """Return the validated regular path to a sample's clean JPEG file."""
         with self._lock:
-            img_path = self._resolve_sample_path(sample_id, _IMAGE_SUFFIX)
+            img_path, _label_path, _meta_path = self._validate_triplet_paths_locked(sample_id)
             _check_regular_file_not_symlink(img_path)
             return img_path
 

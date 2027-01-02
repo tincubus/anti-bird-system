@@ -20,6 +20,7 @@ from anti_bird.domain import BoundingBox, Detection, DeterrencePulse, Frame
 from anti_bird.ports import Clock, DeterrentActuator
 from anti_bird.secrets import RtspEndpoint, TapoCredentials
 from tests.fakes import ScriptedDetector
+from tests.onnx_helpers import write_constant_yolo_model
 
 _CONFIG_TEMPLATE = """
 protected_zone:
@@ -786,8 +787,6 @@ def test_cli_snapshot_handles_directory_output_and_missing_env_file(
 def test_cli_run_reports_training_sample_status_and_wires_store(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from tests.onnx_helpers import write_constant_yolo_model
-
     monkeypatch.setenv("RTSP_USERNAME", "u")
     monkeypatch.setenv("RTSP_PASSWORD", "run-sec")
     sample_dir = tmp_path / "live_samples"

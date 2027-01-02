@@ -509,7 +509,6 @@ class TrainingSampleConfig(_StrictModel):
         return self
 
 
-
 class ObservabilityConfig(_StrictModel):
     """Local-only JSONL event log rotation and opt-in snapshot settings."""
 

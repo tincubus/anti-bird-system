@@ -770,3 +770,72 @@ def test_retention_evicts_oldest_curated_when_no_unreviewed_remain(tmp_path: Pat
     assert remaining == {c2.sample_id, c3.sample_id}
 
 
+def test_metadata_overflow_write_caps_missing_label_heal_and_image_sibling_check(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import anti_bird.training_samples as ts_module
+
+    target = tmp_path / "samples"
+    clock = VirtualClock(_START_WALL, start_monotonic=0.0)
+    store = TrainingSampleStore(
+        config=TrainingSampleConfig(enabled=True, directory=target),
+        detector_config=_detector_config(),
+        clock=clock,
+    )
+    det = Detection(label="bird", confidence=0.8, box=BoundingBox(20.0, 10.0, 60.0, 50.0))
+    valid = store.save_sample(_make_frame(clock), SampleCategory.TRIGGER, [det])
+    assert valid is not None
+
+    # 1. Boundary-year timestamp overflowing epoch seconds raises ValueError, never OverflowError.
+    bad_ts = dict(valid.to_dict(), sample_id="overflowts", timestamp="0001-01-01T00:00:00+07:00")
+    (target / "overflowts.json").write_text(json.dumps(bad_ts), encoding="utf-8")
+    with pytest.raises(ValueError, match="timestamp"):
+        store.get_sample("overflowts")
+
+    # 2. Overflowing JSON float (1e400 -> inf) inside detection and huge int (10**400) rejected.
+    bad_det_text = json.dumps(dict(valid.to_dict(), sample_id="infdet")).replace("0.8", "1e400")
+    (target / "infdet.json").write_text(bad_det_text, encoding="utf-8")
+    with pytest.raises(ValueError, match="confidence"):
+        store.get_sample("infdet")
+
+    bad_int_text = json.dumps(dict(valid.to_dict(), sample_id="hugeint")).replace(
+        "0.3", str(10**400)
+    )
+    (target / "hugeint.json").write_text(bad_int_text, encoding="utf-8")
+    with pytest.raises(ValueError, match="confidence_threshold"):
+        store.get_sample("hugeint")
+
+    # list_samples safely skips all three corrupt records and keeps only valid.
+    listed, total = store.list_samples()
+    assert total == 1
+    assert [r.sample_id for r in listed] == [valid.sample_id]
+
+    # 3. mark_confirmed self-heals a deleted/missing .txt file when detections exist.
+    expected_label = (target / valid.label_filename).read_text(encoding="utf-8")
+    (target / valid.label_filename).unlink()
+    healed = store.mark_confirmed(valid.sample_id)
+    assert healed.status is CurationStatus.CONFIRMED
+    assert (target / valid.label_filename).read_text(encoding="utf-8") == expected_label
+
+    # 4. get_image_path rejects a sample whose .txt sibling is a symlink.
+    outside = tmp_path / "outside.txt"
+    outside.write_text("x", encoding="utf-8")
+    (target / valid.label_filename).unlink()
+    (target / valid.label_filename).symlink_to(outside)
+    with pytest.raises(InvalidSampleIdError):
+        store.get_image_path(valid.sample_id)
+
+    # 5. save_sample refuses metadata exceeding _MAX_METADATA_BYTES before touching disk.
+    monkeypatch.setattr(ts_module, "_MAX_METADATA_BYTES", 64)
+    fresh_dir = tmp_path / "capped"
+    capped_store = TrainingSampleStore(
+        config=TrainingSampleConfig(enabled=True, directory=fresh_dir),
+        detector_config=_detector_config(),
+        clock=clock,
+    )
+    with pytest.raises(ValueError, match="maximum allowed size"):
+        capped_store.save_sample(_make_frame(clock), SampleCategory.UNCERTAIN, [det])
+    assert not fresh_dir.exists()
+
+
