@@ -587,8 +587,17 @@ def test_validate_model_clamps_edge_yolo_boxes_and_rejects_bad_datasets(tmp_path
     symlink_dir = tmp_path / "symlink_val"
     _write_image(symlink_dir / "img.jpg")
     (symlink_dir / "img.txt").symlink_to(tmp_path / "does_not_exist.txt")
-    with pytest.raises(ModelValidationError, match="Broken symlink"):
+    with pytest.raises(ModelValidationError, match="Broken symlink") as lbl_exc:
         validate_model(cfg, model_path, val_dir=symlink_dir, warmup=0, benchmark_runs=1)
+    assert lbl_exc.value.__cause__ is None
+
+    # Broken symlink for a validation image alongside a valid image must fail loudly too
+    img_symlink_dir = tmp_path / "img_symlink_val"
+    _write_image(img_symlink_dir / "ok.jpg")
+    (img_symlink_dir / "missing.jpg").symlink_to(tmp_path / "missing_target.jpg")
+    with pytest.raises(ModelValidationError, match="Broken symlink") as img_exc:
+        validate_model(cfg, model_path, val_dir=img_symlink_dir, warmup=0, benchmark_runs=1)
+    assert img_exc.value.__cause__ is None
 
 
 @pytest.mark.parametrize(
@@ -846,6 +855,7 @@ def test_validate_model_veto_recall_gate_boundary_zero_gt_and_narrowed_labels(
     )
     assert narrow_cli.exit_code == 0, narrow_cli.output
     assert "veto (ungated)" in narrow_cli.output
+    assert "(ungated: person)" in narrow_cli.output
 
 
 def test_validate_model_cli_never_imports_torch_or_ultralytics(tmp_path: Path) -> None:

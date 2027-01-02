@@ -34,6 +34,7 @@ from anti_bird.model_validator import (
     DEFAULT_BENCHMARK_RUNS,
     DEFAULT_MIN_VETO_RECALL,
     DEFAULT_WARMUP_RUNS,
+    ClassRole,
     ModelValidationError,
     ModelValidationReport,
     validate_model,
@@ -651,7 +652,7 @@ def _format_class_map(class_map: Mapping[int, str]) -> str:
     return ", ".join(f"{class_id}: {label}" for class_id, label in sorted(class_map.items()))
 
 
-def _format_class_role(role: str, *, is_gated: bool) -> str:
+def _format_class_role(role: ClassRole, *, is_gated: bool) -> str:
     if role == "veto" and not is_gated:
         return "veto (ungated)"
     return role
@@ -711,6 +712,15 @@ def _echo_validation_report(report: ModelValidationReport) -> None:
         if report.contract.output_layout == "canonical"
         else "transposed (1, N, 4+C)"
     )
+    ungated_suffix = ""
+    if report.evaluation is not None:
+        ungated = [
+            m.label
+            for m in report.evaluation.class_metrics
+            if m.role == "veto" and not m.is_gated
+        ]
+        if ungated:
+            ungated_suffix = f" (ungated: {', '.join(ungated)})"
     typer.echo(f"Model: {redact_urls_in_text(str(report.model_path))}")
     typer.echo("Contract: PASS")
     typer.echo(f"Provider: {', '.join(report.contract.providers)}")
@@ -720,7 +730,7 @@ def _echo_validation_report(report: ModelValidationReport) -> None:
         f"({layout_desc})"
     )
     typer.echo(f"Bird class IDs: {_format_class_map(report.bird_class_ids)}")
-    typer.echo(f"Safety Veto class IDs: {_format_class_map(report.veto_class_ids)}")
+    typer.echo(f"Safety Veto class IDs: {_format_class_map(report.veto_class_ids)}{ungated_suffix}")
     typer.echo(
         f"CPU Latency ({report.latency.warmup_runs} warmup, "
         f"{report.latency.benchmark_runs} runs): "

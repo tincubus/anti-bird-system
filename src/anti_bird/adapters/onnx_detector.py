@@ -229,6 +229,8 @@ class OnnxYoloDetector:
             raw_outputs = self._session.run([self._output_name], {self._input_name: input_tensor})
         except Exception as exc:
             raise ValueError(f"ONNX inference failed ({type(exc).__name__}).") from exc
+        if not raw_outputs:
+            raise ValueError("ONNX inference returned no output tensors.")
         try:
             raw_array = np.asarray(raw_outputs[0], dtype=np.float32)
         except (TypeError, ValueError) as exc:
@@ -244,7 +246,7 @@ class OnnxYoloDetector:
         if providers != (CPU_PROVIDER,):
             providers_str = ", ".join(providers) or "none"
             raise ValueError(
-                f"ONNX model validation must run strictly on {CPU_PROVIDER}, got: {providers_str}."
+                f"ONNX inference must run strictly on {CPU_PROVIDER}, got: {providers_str}."
             )
         input_meta = self._session.get_inputs()[0]
         output_meta = self._session.get_outputs()[0]

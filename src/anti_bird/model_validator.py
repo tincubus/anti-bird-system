@@ -157,22 +157,27 @@ def _make_dummy_frame(input_size: int) -> Frame:
     return Frame(image=image, timestamp=_DUMMY_TIMESTAMP, monotonic_time=0.0, sequence=0)
 
 
-def _check_canonical_class_count_ambiguity(
+def _check_class_count_layout_ambiguity(
     contract: OnnxContractInfo,
     configured_class_ids: Mapping[int, str],
 ) -> None:
+    """Reject large-N models whose small feature axis likely flipped layout instead of failing."""
+    if len(contract.output_shape) != 3:
+        return
     min_features = max(configured_class_ids) + 5
-    if (
-        contract.output_layout == "transposed"
-        and len(contract.output_shape) == 3
-        and 4 <= contract.output_shape[1] < min_features
-        and contract.output_shape[2] > _MAX_AMBIGUOUS_TRANSPOSED_FEATURES
-    ):
-        num_classes = contract.output_shape[1] - 4
+    if contract.output_layout == "transposed":
+        feature_dim, anchor_dim = contract.output_shape[1], contract.output_shape[2]
+        suspected_layout = "canonical (1, 4+C, N)"
+    else:
+        feature_dim, anchor_dim = contract.output_shape[2], contract.output_shape[1]
+        suspected_layout = "transposed (1, N, 4+C)"
+
+    if 4 <= feature_dim < min_features and anchor_dim > _MAX_AMBIGUOUS_TRANSPOSED_FEATURES:
+        num_classes = feature_dim - 4
         raise ModelValidationError(
-            f"ONNX model output shape {contract.output_shape} appears to be canonical "
-            f"(1, 4+C, N) with only {num_classes} class(es), which is out of range for "
-            f"configured class IDs (requires at least {min_features} features)."
+            f"ONNX model output shape {contract.output_shape} appears to be {suspected_layout} "
+            f"with only {num_classes} class(es), which is out of range for configured class IDs "
+            f"(requires at least {min_features} features)."
         )
 
 
@@ -228,14 +233,14 @@ def _resolve_yolo_dirs(val_dir: Path) -> tuple[str, Path, Path]:
 
 def _discover_validation_pairs(val_dir: Path) -> tuple[str, list[tuple[Path, Path]]]:
     layout, images_dir, labels_dir = _resolve_yolo_dirs(val_dir)
-    image_paths = sorted(
-        (
-            entry
-            for entry in images_dir.iterdir()
-            if entry.is_file() and entry.suffix.lower() in SUPPORTED_IMAGE_EXTENSIONS
-        ),
-        key=lambda path: path.name,
-    )
+    image_paths: list[Path] = []
+    for entry in sorted(images_dir.iterdir(), key=lambda path: path.name):
+        if entry.suffix.lower() not in SUPPORTED_IMAGE_EXTENSIONS:
+            continue
+        if entry.is_symlink() and not entry.exists():
+            raise ModelValidationError(f"Broken symlink for validation image: {entry}")
+        if entry.is_file():
+            image_paths.append(entry)
     if not image_paths:
         raise ModelValidationError(f"No validation images found in {images_dir}.")
 
@@ -270,7 +275,7 @@ def _parse_yolo_labels(
     except (OSError, UnicodeDecodeError) as exc:
         raise ModelValidationError(
             f"Unable to read YOLO label file {label_path} ({type(exc).__name__})."
-        ) from exc
+        ) from None
 
     boxes_by_label: dict[str, list[BoundingBox]] = {}
     for line_no, raw_line in enumerate(content.splitlines(), start=1):
@@ -291,11 +296,11 @@ def _parse_yolo_labels(
         class_id = int(raw_class_id)
         try:
             cx, cy, box_w, box_h = (float(token) for token in parts[1:])
-        except ValueError as exc:
+        except ValueError:
             raise ModelValidationError(
                 f"Malformed YOLO label in {label_path}:{line_no} "
                 "(coordinates must be finite numbers)."
-            ) from exc
+            ) from None
         if not all(math.isfinite(val) for val in (cx, cy, box_w, box_h)):
             raise ModelValidationError(
                 f"Malformed YOLO label in {label_path}:{line_no} "
@@ -378,6 +383,7 @@ def _match_image_class(
 def _evaluate_dataset(
     detector: OnnxYoloDetector,
     config: AppConfig,
+    class_id_to_label: Mapping[int, str],
     val_dir: Path,
     *,
     iou_threshold: float,
@@ -386,14 +392,12 @@ def _evaluate_dataset(
     resolved_val_dir = val_dir.expanduser()
     layout, pairs = _discover_validation_pairs(resolved_val_dir)
 
-    class_id_to_label: dict[int, str] = {
-        **config.detector.bird_class_ids,
-        **config.detector.veto_class_ids,
-    }
     label_to_ids: dict[str, list[int]] = {}
     for class_id, label in sorted(class_id_to_label.items()):
         label_to_ids.setdefault(label, []).append(class_id)
     veto_class_labels = set(config.detector.veto_class_ids.values())
+    # Gate configured veto_labels intersecting veto_class_ids even if safety_veto.enabled is false
+    # so validation stays fail-safe before deploying a candidate model.
     gated_veto_labels = set(config.safety_veto.veto_labels) & veto_class_labels
 
     counts: dict[str, _ClassCounts] = {label: _ClassCounts() for label in label_to_ids}
@@ -496,7 +500,7 @@ def validate_model(
     try:
         validated_config = config.with_model_path(resolved_model_path)
     except ValueError as exc:
-        raise ModelValidationError(redact_urls_in_text(str(exc))) from exc
+        raise ModelValidationError(redact_urls_in_text(str(exc))) from None
 
     detector_config = validated_config.detector
     configured_class_ids: dict[int, str] = {
@@ -509,9 +513,9 @@ def validate_model(
         detector = OnnxYoloDetector(detector_config)
         contract = detector.probe_contract(dummy_frame)
     except (OSError, ValueError) as exc:
-        raise ModelValidationError(redact_urls_in_text(str(exc))) from exc
+        raise ModelValidationError(redact_urls_in_text(str(exc))) from None
 
-    _check_canonical_class_count_ambiguity(contract, configured_class_ids)
+    _check_class_count_layout_ambiguity(contract, configured_class_ids)
 
     try:
         latency = _benchmark_latency(
@@ -524,6 +528,7 @@ def validate_model(
             _evaluate_dataset(
                 detector,
                 validated_config,
+                configured_class_ids,
                 val_dir,
                 iou_threshold=iou_threshold,
                 min_veto_recall=min_veto_recall,
@@ -531,8 +536,13 @@ def validate_model(
             if val_dir is not None
             else None
         )
+    except ModelValidationError as exc:
+        redacted = redact_urls_in_text(str(exc))
+        if redacted != str(exc):
+            raise ModelValidationError(redacted) from None
+        raise
     except (OSError, ValueError) as exc:
-        raise ModelValidationError(redact_urls_in_text(str(exc))) from exc
+        raise ModelValidationError(redact_urls_in_text(str(exc))) from None
 
     return ModelValidationReport(
         model_path=resolved_model_path,
