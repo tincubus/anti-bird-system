@@ -561,4 +561,3 @@ training_samples:
     assert len(list(sample_dir.glob("*.jpg"))) == 1
     assert len(list(sample_dir.glob("*.txt"))) == 1
     assert len(list(sample_dir.glob("*.json"))) == 1
-

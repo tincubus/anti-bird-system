@@ -2232,6 +2232,3 @@ def test_pipeline_isolates_runtime_and_value_errors_from_training_sample_store(
 
     assert summary.pulses_fired == 1
     assert events[0].error == f"Training sample write failed ({exc_type.__name__})."
-
-
-

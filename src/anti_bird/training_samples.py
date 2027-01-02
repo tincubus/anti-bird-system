@@ -115,6 +115,17 @@ def _to_utc_datetime(moment: datetime) -> datetime:
     return moment.astimezone(UTC)
 
 
+def _timestamp_to_epoch(moment: datetime) -> tuple[datetime, float]:
+    try:
+        utc = _to_utc_datetime(moment)
+        ts = utc.timestamp()
+    except (ValueError, OverflowError, OSError) as exc:
+        raise ValueError("Training Sample timestamp is out of supported range.") from exc
+    if not math.isfinite(ts):
+        raise ValueError("Training Sample timestamp must be finite.")
+    return utc, ts
+
+
 def _parse_iso_timestamp(value: object) -> float | None:
     if not isinstance(value, str):
         return None
@@ -137,6 +148,10 @@ def _is_finite_number(value: object) -> TypeGuard[int | float]:
         return math.isfinite(value)
     except OverflowError:
         return False
+
+
+def _is_finite_int(value: object) -> TypeGuard[int]:
+    return _is_non_bool_int(value) and _is_finite_number(value)
 
 
 def _reject_json_constant(token: str) -> object:
@@ -261,6 +276,48 @@ def _serialize_metadata(record: TrainingSampleRecord) -> bytes:
     return (encoded + "\n").encode("utf-8")
 
 
+def _check_payload_size(label_bytes: bytes, metadata_bytes: bytes) -> None:
+    if len(label_bytes) > _MAX_LABEL_BYTES or len(metadata_bytes) > _MAX_METADATA_BYTES:
+        raise ValueError("Training Sample label or metadata exceeds maximum allowed size.")
+
+
+def _validate_detection_dict(item: object) -> dict[str, object]:
+    if not isinstance(item, dict):
+        raise ValueError("Training Sample detections must be a list of objects.")
+    allowed_keys = {"label", "class_id", "confidence", "box"}
+    if set(item) != allowed_keys:
+        raise ValueError("Training Sample detection object has invalid keys.")
+    label = item["label"]
+    if not isinstance(label, str) or not label.strip():
+        raise ValueError("Training Sample detection label must be a non-empty string.")
+    class_id = item["class_id"]
+    if not _is_finite_int(class_id) or class_id < 0:
+        raise ValueError("Training Sample detection class_id must be a non-negative integer.")
+    confidence = item["confidence"]
+    if not _is_finite_number(confidence):
+        raise ValueError("Training Sample detection confidence must be finite.")
+    raw_box = item["box"]
+    if not isinstance(raw_box, dict) or set(raw_box) != {"x1", "y1", "x2", "y2"}:
+        raise ValueError("Training Sample detection box must contain exactly x1, y1, x2, y2.")
+    x1, y1, x2, y2 = raw_box["x1"], raw_box["y1"], raw_box["x2"], raw_box["y2"]
+    if not (
+        _is_finite_number(x1)
+        and _is_finite_number(y1)
+        and _is_finite_number(x2)
+        and _is_finite_number(y2)
+    ):
+        raise ValueError("Training Sample detection box coordinates must be finite.")
+    fx1, fy1, fx2, fy2 = float(x1), float(y1), float(x2), float(y2)
+    if fx2 < fx1 or fy2 < fy1:
+        raise ValueError("Training Sample detection box coordinates are inverted.")
+    return {
+        "label": label,
+        "class_id": class_id,
+        "confidence": float(confidence),
+        "box": {"x1": fx1, "y1": fy1, "x2": fx2, "y2": fy2},
+    }
+
+
 def _parse_metadata_record(
     payload: object,
     expected_id: str,
@@ -283,36 +340,25 @@ def _parse_metadata_record(
 
     width = payload.get("image_width")
     height = payload.get("image_height")
-    if not _is_non_bool_int(width) or not _is_non_bool_int(height) or width <= 0 or height <= 0:
-        raise ValueError("Training Sample image dimensions must be positive integers.")
+    if not _is_finite_int(width) or not _is_finite_int(height) or width <= 0 or height <= 0:
+        raise ValueError("Training Sample image dimensions must be positive finite integers.")
 
     raw_model_path = payload.get("model_path")
     if raw_model_path is not None and not isinstance(raw_model_path, str):
         raise ValueError("Training Sample model_path must be a string or null.")
 
     raw_input_size = payload.get("model_input_size")
-    if raw_input_size is not None and (not _is_non_bool_int(raw_input_size) or raw_input_size <= 0):
+    if raw_input_size is not None and (not _is_finite_int(raw_input_size) or raw_input_size <= 0):
         raise ValueError("Training Sample model_input_size must be a positive integer or null.")
 
-    raw_conf = payload.get("confidence_threshold")
-    if raw_conf is not None and not _is_finite_number(raw_conf):
+    raw_threshold = payload.get("confidence_threshold")
+    if raw_threshold is not None and not _is_finite_number(raw_threshold):
         raise ValueError("Training Sample confidence_threshold must be a finite number or null.")
 
     raw_detections = payload.get("detections")
-    if not isinstance(raw_detections, list) or not all(
-        isinstance(item, dict) for item in raw_detections
-    ):
+    if not isinstance(raw_detections, list):
         raise ValueError("Training Sample detections must be a list of objects.")
-    for item in raw_detections:
-        if "confidence" in item and not _is_finite_number(item["confidence"]):
-            raise ValueError("Training Sample detection confidence must be finite.")
-        raw_box = item.get("box")
-        if raw_box is not None:
-            if not isinstance(raw_box, dict):
-                raise ValueError("Training Sample detection box must be an object.")
-            for coord_key in ("x1", "y1", "x2", "y2"):
-                if coord_key in raw_box and not _is_finite_number(raw_box[coord_key]):
-                    raise ValueError("Training Sample detection box coordinates must be finite.")
+    detections = tuple(_validate_detection_dict(item) for item in raw_detections)
 
     record = TrainingSampleRecord(
         sample_id=expected_id,
@@ -323,8 +369,8 @@ def _parse_metadata_record(
         image_height=height,
         model_path=raw_model_path,
         model_input_size=raw_input_size,
-        confidence_threshold=float(raw_conf) if raw_conf is not None else None,
-        detections=tuple(dict(item) for item in raw_detections),
+        confidence_threshold=float(raw_threshold) if raw_threshold is not None else None,
+        detections=detections,
         image_filename=f"{expected_id}{_IMAGE_SUFFIX}",
         label_filename=f"{expected_id}{_LABEL_SUFFIX}",
         metadata_filename=f"{expected_id}{_METADATA_SUFFIX}",
@@ -546,7 +592,7 @@ class TrainingSampleStore:
 
     def _validate_triplet_paths_locked(self, sample_id: str) -> tuple[Path, Path, Path]:
         img_path, label_path, meta_path = self._resolve_triplet_paths(sample_id)
-        for sibling in (img_path, label_path):
+        for sibling in (img_path, label_path, meta_path):
             with contextlib.suppress(FileNotFoundError):
                 _check_regular_file_not_symlink(sibling)
         return img_path, label_path, meta_path
@@ -661,11 +707,13 @@ class TrainingSampleStore:
         except FileNotFoundError:
             pass
 
+        metadata_bytes = _serialize_metadata(updated)
+        _check_payload_size(new_label_bytes, metadata_bytes)
         tmp_label = _write_temp_file(label_path.parent, new_label_bytes, sample_ts)
         tmp_meta: Path | None = None
         label_replaced = False
         try:
-            tmp_meta = _write_temp_file(meta_path.parent, _serialize_metadata(updated), sample_ts)
+            tmp_meta = _write_temp_file(meta_path.parent, metadata_bytes, sample_ts)
             tmp_label.replace(label_path)
             label_replaced = True
             tmp_meta.replace(meta_path)
@@ -744,10 +792,11 @@ class TrainingSampleStore:
             ):
                 return None
 
-            utc_now = _to_utc_datetime(self._clock.now())
-            now_ts = utc_now.timestamp()
-            utc_sample = _to_utc_datetime(timestamp) if timestamp is not None else utc_now
-            sample_ts = utc_sample.timestamp()
+            utc_now, now_ts = _timestamp_to_epoch(self._clock.now())
+            if timestamp is not None:
+                utc_sample, sample_ts = _timestamp_to_epoch(timestamp)
+            else:
+                utc_sample, sample_ts = utc_now, now_ts
 
             directory = self._config.directory
             sample_id = self._next_sample_id_locked(directory, utc_sample, category)
@@ -767,10 +816,7 @@ class TrainingSampleStore:
                 metadata_filename=f"{sample_id}{_METADATA_SUFFIX}",
             )
             metadata_bytes = _serialize_metadata(record)
-            if len(label_bytes) > _MAX_LABEL_BYTES or len(metadata_bytes) > _MAX_METADATA_BYTES:
-                raise ValueError(
-                    "Training Sample label or metadata exceeds maximum allowed size."
-                )
+            _check_payload_size(label_bytes, metadata_bytes)
             new_triplet_bytes = len(image_bytes) + len(label_bytes) + len(metadata_bytes)
             if new_triplet_bytes > max_total_bytes:
                 self._prune_locked(now_ts=now_ts, protected_id=None)
@@ -865,7 +911,9 @@ class TrainingSampleStore:
                     updated,
                     sample_ts,
                 )
-            tmp_meta = _write_temp_file(meta_path.parent, _serialize_metadata(updated), sample_ts)
+            metadata_bytes = _serialize_metadata(updated)
+            _check_payload_size(b"", metadata_bytes)
+            tmp_meta = _write_temp_file(meta_path.parent, metadata_bytes, sample_ts)
             try:
                 tmp_meta.replace(meta_path)
             except Exception:

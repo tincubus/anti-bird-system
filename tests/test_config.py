@@ -1279,5 +1279,3 @@ def test_training_samples_config_forbids_unknown_fields(tmp_path: Path) -> None:
     message = format_validation_error(exc_info.value)
     assert "upload_token" in message
     assert "supersecret" not in message
-
-

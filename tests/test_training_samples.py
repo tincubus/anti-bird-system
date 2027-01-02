@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import os
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 
 import cv2
@@ -12,6 +12,7 @@ import numpy as np
 import pytest
 from numpy.typing import NDArray
 
+import anti_bird.training_samples as ts_module
 from anti_bird.config import DetectorConfig, TrainingSampleConfig
 from anti_bird.domain import BoundingBox, Detection, Frame
 from anti_bird.training_samples import (
@@ -774,8 +775,6 @@ def test_metadata_overflow_write_caps_missing_label_heal_and_image_sibling_check
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import anti_bird.training_samples as ts_module
-
     target = tmp_path / "samples"
     clock = VirtualClock(_START_WALL, start_monotonic=0.0)
     store = TrainingSampleStore(
@@ -793,20 +792,59 @@ def test_metadata_overflow_write_caps_missing_label_heal_and_image_sibling_check
     with pytest.raises(ValueError, match="timestamp"):
         store.get_sample("overflowts")
 
-    # 2. Overflowing JSON float (1e400 -> inf) inside detection and huge int (10**400) rejected.
-    bad_det_text = json.dumps(dict(valid.to_dict(), sample_id="infdet")).replace("0.8", "1e400")
-    (target / "infdet.json").write_text(bad_det_text, encoding="utf-8")
+    # 2. Overflowing JSON float (1e400 -> inf), huge ints, extra keys, and inverted boxes rejected.
+    bad_det = dict(valid.to_dict(), sample_id="infdet")
+    bad_det["detections"] = [
+        {
+            "label": "bird",
+            "class_id": 14,
+            "confidence": 0.5,
+            "box": {"x1": 0, "y1": 0, "x2": 1, "y2": 1},
+        }
+    ]
+    raw_bad_det = json.dumps(bad_det).replace('"confidence": 0.5', '"confidence": 1e400')
+    (target / "infdet.json").write_text(raw_bad_det, encoding="utf-8")
     with pytest.raises(ValueError, match="confidence"):
         store.get_sample("infdet")
 
-    bad_int_text = json.dumps(dict(valid.to_dict(), sample_id="hugeint")).replace(
-        "0.3", str(10**400)
-    )
-    (target / "hugeint.json").write_text(bad_int_text, encoding="utf-8")
+    bad_int = dict(valid.to_dict(), sample_id="hugeint", confidence_threshold=10**400)
+    (target / "hugeint.json").write_text(json.dumps(bad_int), encoding="utf-8")
     with pytest.raises(ValueError, match="confidence_threshold"):
         store.get_sample("hugeint")
 
-    # list_samples safely skips all three corrupt records and keeps only valid.
+    bad_dim = dict(valid.to_dict(), sample_id="hugedim", image_width=10**400)
+    (target / "hugedim.json").write_text(json.dumps(bad_dim), encoding="utf-8")
+    with pytest.raises(ValueError, match="image dimensions"):
+        store.get_sample("hugedim")
+
+    extra_key = dict(valid.to_dict(), sample_id="extrakey")
+    extra_key["detections"] = [
+        {
+            "label": "bird",
+            "class_id": 14,
+            "confidence": 0.8,
+            "box": {"x1": 0, "y1": 0, "x2": 1, "y2": 1},
+            "extra": 1,
+        }
+    ]
+    (target / "extrakey.json").write_text(json.dumps(extra_key), encoding="utf-8")
+    with pytest.raises(ValueError, match="invalid keys"):
+        store.get_sample("extrakey")
+
+    inverted_box = dict(valid.to_dict(), sample_id="invbox")
+    inverted_box["detections"] = [
+        {
+            "label": "bird",
+            "class_id": 14,
+            "confidence": 0.8,
+            "box": {"x1": 10, "y1": 0, "x2": 5, "y2": 1},
+        }
+    ]
+    (target / "invbox.json").write_text(json.dumps(inverted_box), encoding="utf-8")
+    with pytest.raises(ValueError, match="inverted"):
+        store.get_sample("invbox")
+
+    # list_samples safely skips all corrupt records and keeps only valid.
     listed, total = store.list_samples()
     assert total == 1
     assert [r.sample_id for r in listed] == [valid.sample_id]
@@ -818,24 +856,47 @@ def test_metadata_overflow_write_caps_missing_label_heal_and_image_sibling_check
     assert healed.status is CurationStatus.CONFIRMED
     assert (target / valid.label_filename).read_text(encoding="utf-8") == expected_label
 
-    # 4. get_image_path rejects a sample whose .txt sibling is a symlink.
+    # 4. get_image_path rejects a sample whose .txt sibling is a symlink or .json is a FIFO.
     outside = tmp_path / "outside.txt"
     outside.write_text("x", encoding="utf-8")
     (target / valid.label_filename).unlink()
     (target / valid.label_filename).symlink_to(outside)
     with pytest.raises(InvalidSampleIdError):
         store.get_image_path(valid.sample_id)
+    (target / valid.label_filename).unlink()
+    (target / valid.label_filename).write_text(expected_label, encoding="utf-8")
+    (target / "fifometa.jpg").write_bytes((target / valid.image_filename).read_bytes())
+    os.mkfifo(target / "fifometa.json")
+    with pytest.raises(InvalidSampleIdError):
+        store.get_image_path("fifometa")
 
-    # 5. save_sample refuses metadata exceeding _MAX_METADATA_BYTES before touching disk.
-    monkeypatch.setattr(ts_module, "_MAX_METADATA_BYTES", 64)
-    fresh_dir = tmp_path / "capped"
-    capped_store = TrainingSampleStore(
-        config=TrainingSampleConfig(enabled=True, directory=fresh_dir),
-        detector_config=_detector_config(),
-        clock=clock,
-    )
-    with pytest.raises(ValueError, match="maximum allowed size"):
-        capped_store.save_sample(_make_frame(clock), SampleCategory.UNCERTAIN, [det])
-    assert not fresh_dir.exists()
+    # 5. save_sample converts boundary-year timestamp overflow into ValueError.
+    with pytest.raises(ValueError, match="timestamp"):
+        store.save_sample(
+            _make_frame(clock),
+            SampleCategory.TRIGGER,
+            [det],
+            timestamp=datetime(1, 1, 1, tzinfo=timezone(timedelta(hours=7))),
+        )
 
+    # 6. Payload caps apply to save_sample AND curation rewrites (leaving existing sample intact).
+    with monkeypatch.context() as mp:
+        mp.setattr(ts_module, "_MAX_METADATA_BYTES", 64)
+        fresh_dir = tmp_path / "capped"
+        capped_store = TrainingSampleStore(
+            config=TrainingSampleConfig(enabled=True, directory=fresh_dir),
+            detector_config=_detector_config(),
+            clock=clock,
+        )
+        with pytest.raises(ValueError, match="maximum allowed size"):
+            capped_store.save_sample(_make_frame(clock), SampleCategory.UNCERTAIN, [det])
+        assert not fresh_dir.exists()
 
+    # Compact JSON under cap that expands past cap when status changes to false_positive.
+    meta_len = len((target / valid.metadata_filename).read_bytes())
+    with monkeypatch.context() as mp:
+        mp.setattr(ts_module, "_MAX_METADATA_BYTES", meta_len + 1)
+        with pytest.raises(ValueError, match="maximum allowed size"):
+            store.mark_false_positive(valid.sample_id)
+    still_valid = store.get_sample(valid.sample_id)
+    assert still_valid is not None and still_valid.status is CurationStatus.CONFIRMED

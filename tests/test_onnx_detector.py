@@ -922,4 +922,3 @@ def test_onnx_detector_detect_with_uncertain_matches_detect_on_float32_boundarie
     assert len(baseline_primary) == 1
     assert primary == baseline_primary
     assert uncertain == ()
-
