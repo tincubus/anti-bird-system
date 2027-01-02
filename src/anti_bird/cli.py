@@ -770,7 +770,7 @@ def _parse_local_path(raw: str, flag_name: str) -> Path:
         raise ValueError(f"{flag_name} must not be blank.")
     if _URL_PREFIX_RE.match(stripped):
         raise ValueError(f"{flag_name} must be a local path, not a URL.")
-    return Path(raw)
+    return Path(stripped)
 
 
 @app.command(name="validate-model")

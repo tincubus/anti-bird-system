@@ -886,6 +886,7 @@ class TrainingSampleStore:
                 _img_path, _label_path, meta_path = self._validate_triplet_paths_locked(sample_id)
                 record, _sample_ts = self._load_record_from_meta_locked(sample_id, meta_path)
                 records.append(record)
+            records.sort(key=lambda rec: rec.sample_id)
             return records
 
     def get_sample(self, sample_id: str) -> TrainingSampleRecord | None:

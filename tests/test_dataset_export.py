@@ -848,11 +848,12 @@ def test_export_dataset_dot_dir_and_edge_output_errors(
         assert res_blank.exit_code != 0
         assert "blank" in res_blank.stderr.lower()
 
-    # Trailing slash, backslash, or /. on archive path rejected in CLI.
+    # Trailing slash, backslash, /., or \. on archive path rejected in CLI.
     for bad_archive in (
         f"{tmp_path}/slash.tar.gz/",
         f"{tmp_path}/backslash.tar.gz\\",
         f"{tmp_path}/dot.tar.gz/.",
+        f"{tmp_path}/dot_backslash.tar.gz\\.",
     ):
         res_slash = runner.invoke(
             app,
@@ -863,6 +864,17 @@ def test_export_dataset_dot_dir_and_edge_output_errors(
     assert not (tmp_path / "slash.tar.gz").exists()
     assert not (tmp_path / "backslash.tar.gz").exists()
     assert not (tmp_path / "dot.tar.gz").exists()
+    assert not (tmp_path / "dot_backslash.tar.gz").exists()
+
+    # Trailing whitespace on archive path is stripped so archive mode is preserved.
+    trimmed_archive = tmp_path / "trailing_ws.tar.gz"
+    res_ws = runner.invoke(
+        app,
+        ["export-dataset", "--config", str(cfg_path), "--output", f"{trimmed_archive} "],
+    )
+    assert res_ws.exit_code == 0, res_ws.output
+    assert trimmed_archive.is_file()
+    assert not (tmp_path / "trailing_ws.tar.gz ").exists()
 
     # Slashless URL with credentials (including whitespace before @) rejected without leaking.
     for bad_url in (
@@ -893,6 +905,10 @@ def test_export_dataset_dot_dir_and_edge_output_errors(
     # Overflow val_ratio raises DatasetExportError cleanly.
     with pytest.raises(DatasetExportError, match="val_ratio"):
         export_dataset(config, tmp_path / "overflow_out", val_ratio=10**400)
+
+    # Non-bool curated_only rejected cleanly.
+    with pytest.raises(DatasetExportError, match="curated_only"):
+        export_dataset(config, tmp_path / "bad_curated", curated_only=1)  # type: ignore[arg-type]
 
     # Output parent path being a regular file raises DatasetExportError cleanly.
     file_parent = tmp_path / "parent_is_file"
@@ -927,22 +943,22 @@ def test_export_dataset_respects_restrictive_umask_and_rejects_corrupt_files(
     finally:
         os.umask(old_umask)
 
-    # Rollback when moving entries into an existing empty directory fails mid-way.
+    # Rollback when moving entries into an existing empty directory is interrupted by BaseException.
     empty_dest = tmp_path / "rollback_dest"
     empty_dest.mkdir()
     real_replace = os.replace
     calls = 0
 
-    def _fail_second_move(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
+    def _interrupt_second_move(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
         nonlocal calls
         if Path(dst).parent == empty_dest:
             calls += 1
             if calls == 2:
-                raise OSError("simulated mid-commit failure")
+                raise KeyboardInterrupt("simulated interrupt mid-commit")
         real_replace(src, dst)
 
-    monkeypatch.setattr(os, "replace", _fail_second_move)
-    with pytest.raises(OSError, match="simulated mid-commit failure"):
+    monkeypatch.setattr(os, "replace", _interrupt_second_move)
+    with pytest.raises(KeyboardInterrupt, match="simulated interrupt mid-commit"):
         export_dataset(config, empty_dest)
     assert list(empty_dest.iterdir()) == []
     assert not list(tmp_path.glob(".tmp_export_*"))
@@ -978,10 +994,28 @@ def test_export_dataset_archive_preserves_hard_negative_empty_txt_and_sample_id_
     )
     store.mark_false_positive(s2.sample_id)
 
+    # Rename s1 -> "a" and add "a-b" to verify '-' vs '.' sort order in list_all_samples & tar.
+    samples_dir = config.training_samples.directory
+    orig_meta = (samples_dir / s1.metadata_filename).read_text(encoding="utf-8")
+    orig_img = (samples_dir / s1.image_filename).read_bytes()
+    orig_lbl = (samples_dir / s1.label_filename).read_bytes()
+    for fname in (s1.metadata_filename, s1.image_filename, s1.label_filename):
+        (samples_dir / fname).unlink()
+    for new_id in ("a", "a-b"):
+        (samples_dir / f"{new_id}.jpg").write_bytes(orig_img)
+        (samples_dir / f"{new_id}.txt").write_bytes(orig_lbl)
+        (samples_dir / f"{new_id}.json").write_text(
+            orig_meta.replace(s1.sample_id, new_id),
+            encoding="utf-8",
+        )
+
+    listed_ids = [rec.sample_id for rec in store.list_all_samples()]
+    assert listed_ids == sorted(listed_ids)
+
     archive_path = tmp_path / "hn_archive.tar.gz"
     report = export_dataset(config, archive_path, val_ratio=0.5, seed=42)
     assert report.hard_negative_count == 1
-    assert report.total_samples == 2
+    assert report.total_samples == 3
     assert report.curated_count == 1
 
     with tarfile.open(archive_path, "r:gz") as tf:
@@ -992,8 +1026,9 @@ def test_export_dataset_archive_preserves_hard_negative_empty_txt_and_sample_id_
         extracted = tf.extractfile(hn_entries[0])
         assert extracted is not None
         assert extracted.read() == b""
-        bird_entries = [n for n in names if n.endswith(f"/{s1.sample_id}.txt")]
-        assert len(bird_entries) == 1
-        bird_file = tf.extractfile(bird_entries[0])
-        assert bird_file is not None
-        assert bird_file.read().decode("utf-8").startswith("14 ")
+        for expected_id in ("a", "a-b"):
+            bird_entries = [n for n in names if n.endswith(f"/{expected_id}.txt")]
+            assert len(bird_entries) == 1
+            bird_file = tf.extractfile(bird_entries[0])
+            assert bird_file is not None
+            assert bird_file.read().decode("utf-8").startswith("14 ")

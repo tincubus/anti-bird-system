@@ -12,6 +12,7 @@ import re
 import shutil
 import tarfile
 import tempfile
+import threading
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -38,6 +39,7 @@ _TAR_DIR_MODE = 0o755
 _TAR_FILE_MODE = 0o644
 _CURATED_STATUSES = (CurationStatus.CONFIRMED, CurationStatus.FALSE_POSITIVE)
 _NON_NEG_INT_PATTERN = re.compile(r"[0-9]+")
+_UMASK_LOCK = threading.Lock()
 
 
 class DatasetExportError(ValueError):
@@ -82,9 +84,16 @@ class _UnusedClock:
 
 
 def _current_umask() -> int:
-    mask = os.umask(0o077)
-    os.umask(mask)
-    return mask
+    try:
+        for line in Path("/proc/self/status").read_text(encoding="ascii").splitlines():
+            if line.startswith("Umask:"):
+                return int(line.split(":", 1)[1].strip(), 8)
+    except (OSError, ValueError):
+        pass
+    with _UMASK_LOCK:
+        mask = os.umask(0o077)
+        os.umask(mask)
+        return mask
 
 
 def is_archive_path(path: Path) -> bool:
@@ -214,19 +223,21 @@ def _commit_into_existing_empty_dir(staging_dir: Path, output_path: Path) -> Non
             f"Output directory must be empty or not yet exist: {redact_path_text(str(output_path))}"
         )
     # Preserve the existing directory inode (e.g., Path(".")) without altering its permissions;
-    # roll back any moved entries if a later move fails.
+    # roll back any moved entries if a later move or staging rmdir fails.
     moved: list[tuple[Path, Path]] = []
     try:
         for entry in sorted(staging_dir.iterdir(), key=lambda path: path.name):
             dest = output_path / entry.name
             os.replace(entry, dest)
             moved.append((entry, dest))
-    except Exception:
+        staging_dir.rmdir()
+    except BaseException as exc:
         for src, dest in reversed(moved):
-            with contextlib.suppress(OSError):
+            try:
                 os.replace(dest, src)
+            except OSError as rollback_exc:
+                exc.add_note(f"Export rollback failed ({type(rollback_exc).__name__}).")
         raise
-    staging_dir.rmdir()
 
 
 def _write_directory_dataset_streaming(
@@ -238,6 +249,7 @@ def _write_directory_dataset_streaming(
     staging_dir = Path(tempfile.mkdtemp(dir=output_path.parent, prefix=".tmp_export_"))
     class_counts = {class_id: 0 for class_id in plan.configured_class_ids}
     hard_negative_count = 0
+    committed = False
     try:
         for split_name, split_ids in (("train", plan.train_ids), ("val", plan.val_ids)):
             images_dir = staging_dir / "images" / split_name
@@ -260,9 +272,10 @@ def _write_directory_dataset_streaming(
         else:
             os.chmod(staging_dir, 0o777 & ~umask)
             os.replace(staging_dir, output_path)
-    except Exception:
-        shutil.rmtree(staging_dir, ignore_errors=True)
-        raise
+        committed = True
+    finally:
+        if not committed:
+            shutil.rmtree(staging_dir, ignore_errors=True)
     return class_counts, hard_negative_count
 
 
