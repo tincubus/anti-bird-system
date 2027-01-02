@@ -786,33 +786,60 @@ def test_cli_snapshot_handles_directory_output_and_missing_env_file(
 def test_cli_run_reports_training_sample_status_and_wires_store(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from tests.onnx_helpers import write_constant_yolo_model
+
     monkeypatch.setenv("RTSP_USERNAME", "u")
     monkeypatch.setenv("RTSP_PASSWORD", "run-sec")
     sample_dir = tmp_path / "live_samples"
+    raw_out = np.zeros((1, 6, 1), dtype=np.float32)
+    raw_out[0, :, 0] = [32.0, 32.0, 20.0, 20.0, 0.20, 0.0]
+    model_path = write_constant_yolo_model(tmp_path / "live_uncertain.onnx", raw_out, input_size=64)
+    detector_yaml = (
+        f"camera:\n  host: 192.168.1.25\n"
+        f"detector:\n  model_path: {model_path.name}\n  input_size: 64\n"
+        f"  confidence_threshold: 0.5\n  bird_class_ids:\n    0: bird\n"
+        f"  veto_class_ids:\n    1: person\n"
+    )
     config_file = _write_config(
         tmp_path,
-        f"camera:\n  host: 192.168.1.25\ntraining_samples:\n  enabled: true\n"
-        f"  directory: {sample_dir.name}\n",
+        detector_yaml
+        + f"training_samples:\n  enabled: true\n  directory: {sample_dir.name}\n"
+        f"  uncertain_min_confidence: 0.15\n  uncertain_cooldown_seconds: 30.0\n",
     )
 
-    class _EmptySource:
+    class _OneFrameSource:
         def frames(self) -> Any:
-            return iter(())
+            yield Frame(
+                image=np.full((64, 64, 3), 80, dtype=np.uint8),
+                timestamp=datetime(2026, 6, 1, 10, 0, 0),
+                monotonic_time=0.0,
+                sequence=0,
+            )
 
         def close(self) -> None:
             pass
 
     monkeypatch.setattr(
         "anti_bird.cli._build_rtsp_source",
-        lambda *_args, **_kwargs: _EmptySource(),
+        lambda *_args, **_kwargs: _OneFrameSource(),
     )
     result = CliRunner().invoke(app, ["run", "--config", str(config_file), "--dry-run"])
 
     assert result.exit_code == 0, result.output
     assert f"Training samples: enabled ({sample_dir.resolve()})" in result.output
     assert "run-sec" not in result.output
+    assert len(list(sample_dir.glob("*.jpg"))) == 1
+    assert len(list(sample_dir.glob("*.txt"))) == 1
+    assert len(list(sample_dir.glob("*.json"))) == 1
 
-    disabled_cfg = _write_config(tmp_path, "camera:\n  host: 192.168.1.25\n")
+    off_dir = tmp_path / "off_samples"
+    disabled_cfg = _write_config(
+        tmp_path,
+        detector_yaml
+        + f"training_samples:\n  enabled: false\n  directory: {off_dir.name}\n"
+        f"  uncertain_min_confidence: 0.15\n",
+    )
     off_result = CliRunner().invoke(app, ["run", "--config", str(disabled_cfg), "--dry-run"])
     assert off_result.exit_code == 0, off_result.output
     assert "Training samples: disabled" in off_result.output
+    assert not off_dir.exists()

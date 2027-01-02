@@ -152,6 +152,7 @@ class DetectionPipeline:
         frame: Frame,
         decision: PolicyDecision,
         evaluated_zone: Polygon,
+        primary_detections: Sequence[Detection] = (),
         uncertain_detections: Sequence[Detection] = (),
     ) -> None:
         if (
@@ -175,7 +176,7 @@ class DetectionPipeline:
             )
             if snapshot_error is not None:
                 errors.append(snapshot_error)
-            sample_error = _harvest(SampleCategory.TRIGGER, decision.bird_detections)
+            sample_error = _harvest(SampleCategory.TRIGGER, primary_detections)
             if sample_error is not None:
                 errors.append(sample_error)
         elif decision.kind is DecisionKind.SAFETY_VETO:
@@ -186,19 +187,21 @@ class DetectionPipeline:
             )
             if snapshot_error is not None:
                 errors.append(snapshot_error)
-            sample_error = _harvest(SampleCategory.SAFETY_VETO, combined)
+            sample_error = _harvest(SampleCategory.SAFETY_VETO, primary_detections)
             if sample_error is not None:
                 errors.append(sample_error)
         elif decision.kind is DecisionKind.HOURLY_CAP_REACHED:
             event_kind = EventKind.HOURLY_CAP_SUPPRESSED
             snapshot_path = None
             if uncertain_detections:
-                sample_error = _harvest(SampleCategory.UNCERTAIN, uncertain_detections)
+                full_dets = tuple(primary_detections) + tuple(uncertain_detections)
+                sample_error = _harvest(SampleCategory.UNCERTAIN, full_dets)
                 if sample_error is not None:
                     errors.append(sample_error)
         else:
             if uncertain_detections:
-                sample_error = _harvest(SampleCategory.UNCERTAIN, uncertain_detections)
+                full_dets = tuple(primary_detections) + tuple(uncertain_detections)
+                sample_error = _harvest(SampleCategory.UNCERTAIN, full_dets)
                 if sample_error is not None:
                     self._emit_training_sample_error(decision.timestamp, sample_error)
             return
@@ -260,7 +263,7 @@ class DetectionPipeline:
                     decision = self._policy.evaluate(primary, frame_size=frame_size)
                     evaluated_zone = self._policy.zone
                 decision_counts[decision.kind] = decision_counts.get(decision.kind, 0) + 1
-                self._emit_decision(frame, decision, evaluated_zone, uncertain)
+                self._emit_decision(frame, decision, evaluated_zone, primary, uncertain)
                 if decision.kind is DecisionKind.TRIGGERED and decision.pulse is not None:
                     try:
                         self._actuator.fire(decision.pulse)

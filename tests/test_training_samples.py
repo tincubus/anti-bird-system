@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -649,18 +650,21 @@ def test_mark_false_positive_cleans_up_rollback_temp_file_on_double_failure(
         return real_replace(self, dest)
 
     monkeypatch.setattr(Path, "replace", _fail_meta_and_rollback)
-    with pytest.raises(OSError, match="replace failed"):
+    with pytest.raises(OSError, match="replace failed") as exc_info:
         store.mark_false_positive(sample.sample_id)
     monkeypatch.setattr(Path, "replace", real_replace)
 
     assert not any(p.name.endswith(".part") for p in target.iterdir())
+    assert any("Label rollback failed" in note for note in getattr(exc_info.value, "__notes__", ()))
+    # Even though metadata stayed unreviewed while label was truncated, mark_confirmed self-heals.
+    healed = store.mark_confirmed(sample.sample_id)
+    assert healed.status is CurationStatus.CONFIRMED
+    assert (target / sample.label_filename).read_text(encoding="utf-8").strip() != ""
 
 
 def test_list_and_read_reject_partial_symlink_uppercase_json_fifo_oversized_and_redact_id(
     tmp_path: Path,
 ) -> None:
-    import os
-
     target = tmp_path / "samples"
     target.mkdir()
     outside = tmp_path / "secret.txt"
@@ -675,7 +679,7 @@ def test_list_and_read_reject_partial_symlink_uppercase_json_fifo_oversized_and_
     valid = store.save_sample(_make_frame(clock), SampleCategory.TRIGGER, [det])
     assert valid is not None
 
-    # Replace only .jpg sibling with a symlink -> list_samples must skip it.
+    # Replace only .jpg sibling with a symlink -> list_samples and get_sample must reject it.
     (target / valid.image_filename).unlink()
     (target / valid.image_filename).symlink_to(outside)
     assert store.list_samples() == ([], 0)
@@ -696,9 +700,73 @@ def test_list_and_read_reject_partial_symlink_uppercase_json_fifo_oversized_and_
     with pytest.raises(ValueError, match="maximum allowed size"):
         store.get_sample("hugesample")
 
+    # Non-finite JSON constants (NaN/Infinity) are rejected on load.
+    nan_meta = json.dumps(valid.to_dict()).replace("0.8", "NaN")
+    (target / "nansample.json").write_text(
+        nan_meta.replace(valid.sample_id, "nansample"),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Non-finite"):
+        store.get_sample("nansample")
+
+    # Invalid pagination parameters are rejected.
+    with pytest.raises(ValueError, match="offset"):
+        store.list_samples(offset=-1)
+    with pytest.raises(ValueError, match="limit"):
+        store.list_samples(limit=True)
+
     # Raw caller input is never echoed in InvalidSampleIdError.
     with pytest.raises(InvalidSampleIdError) as exc_info:
         store.get_sample("../secret-token-value")
     assert "secret-token-value" not in str(exc_info.value)
+
+
+def test_retention_evicts_oldest_curated_when_no_unreviewed_remain(tmp_path: Path) -> None:
+    target = tmp_path / "samples"
+    clock = VirtualClock(_START_WALL, start_monotonic=0.0)
+    probe_dir = tmp_path / "probe"
+    probe_store = TrainingSampleStore(
+        config=TrainingSampleConfig(enabled=True, directory=probe_dir, jpeg_quality=90),
+        detector_config=_detector_config(),
+        clock=clock,
+    )
+    det = Detection(label="bird", confidence=0.85, box=BoundingBox(10.0, 10.0, 80.0, 60.0))
+    sizes: list[int] = []
+    for seed in (11, 12, 13):
+        rec = probe_store.save_sample(
+            _make_frame(clock, image=_noisy_bgr(seed)),
+            SampleCategory.TRIGGER,
+            [det],
+        )
+        assert rec is not None
+        sizes.append(_triplet_size(probe_dir, rec.sample_id))
+    budget_mb = (sum(sorted(sizes, reverse=True)[:2]) + 100) / (1024.0 * 1024.0)
+
+    store = TrainingSampleStore(
+        config=TrainingSampleConfig(
+            enabled=True,
+            directory=target,
+            max_age_days=30.0,
+            max_total_mb=budget_mb,
+            jpeg_quality=90,
+        ),
+        detector_config=_detector_config(),
+        clock=clock,
+    )
+    c1 = store.save_sample(_make_frame(clock, image=_noisy_bgr(11)), SampleCategory.TRIGGER, [det])
+    assert c1 is not None
+    store.mark_confirmed(c1.sample_id)
+
+    clock.advance(60.0)
+    c2 = store.save_sample(_make_frame(clock, image=_noisy_bgr(12)), SampleCategory.TRIGGER, [det])
+    assert c2 is not None
+    store.mark_false_positive(c2.sample_id)
+
+    clock.advance(60.0)
+    c3 = store.save_sample(_make_frame(clock, image=_noisy_bgr(13)), SampleCategory.TRIGGER, [det])
+    assert c3 is not None
+
+    remaining = {rec.sample_id for rec in store.list_samples()[0]}
+    assert remaining == {c2.sample_id, c3.sample_id}
 
 

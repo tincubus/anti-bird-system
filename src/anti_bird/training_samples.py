@@ -131,7 +131,16 @@ def _is_non_bool_int(value: object) -> TypeGuard[int]:
 
 
 def _is_finite_number(value: object) -> TypeGuard[int | float]:
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+def _reject_json_constant(token: str) -> object:
+    raise ValueError(f"Non-finite JSON constant not allowed: {token}.")
 
 
 def _build_label_to_class_id(detector_config: DetectorConfig) -> dict[str, int]:
@@ -517,10 +526,20 @@ class TrainingSampleStore:
     ) -> tuple[TrainingSampleRecord, float]:
         raw_bytes, _mtime = _read_regular_file_bounded(meta_path, _MAX_METADATA_BYTES)
         try:
-            payload = json.loads(raw_bytes.decode("utf-8"))
+            payload = json.loads(
+                raw_bytes.decode("utf-8"),
+                parse_constant=_reject_json_constant,
+            )
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise ValueError("Corrupt Training Sample metadata.") from exc
         return _parse_metadata_record(payload, sample_id)
+
+    def _validate_triplet_paths_locked(self, sample_id: str) -> tuple[Path, Path, Path]:
+        img_path, label_path, meta_path = self._resolve_triplet_paths(sample_id)
+        for sibling in (img_path, label_path):
+            with contextlib.suppress(FileNotFoundError):
+                _check_regular_file_not_symlink(sibling)
+        return img_path, label_path, meta_path
 
     def _read_pruning_entry_locked(
         self,
@@ -641,7 +660,7 @@ class TrainingSampleStore:
             label_replaced = True
             tmp_meta.replace(meta_path)
             return updated
-        except Exception:
+        except Exception as exc:
             _remove_files_quietly([tmp_label] + ([tmp_meta] if tmp_meta is not None else []))
             if label_replaced:
                 if had_label:
@@ -654,13 +673,16 @@ class TrainingSampleStore:
                         )
                         restore_tmp.replace(label_path)
                         restore_tmp = None
-                    except OSError:
-                        pass
+                    except OSError as rollback_exc:
+                        exc.add_note(f"Label rollback failed ({type(rollback_exc).__name__}).")
                     finally:
                         if restore_tmp is not None:
                             _remove_files_quietly([restore_tmp])
                 else:
-                    _remove_files_quietly([label_path])
+                    try:
+                        label_path.unlink(missing_ok=True)
+                    except OSError as rollback_exc:
+                        exc.add_note(f"Label rollback failed ({type(rollback_exc).__name__}).")
             raise
 
     def save_sample(
@@ -772,10 +794,9 @@ class TrainingSampleStore:
             entries: list[tuple[float, str, TrainingSampleRecord]] = []
             for sample_id in self._iter_sample_ids_locked(directory):
                 try:
-                    img_path, label_path, meta_path = self._resolve_triplet_paths(sample_id)
-                    for sibling in (img_path, label_path):
-                        with contextlib.suppress(FileNotFoundError):
-                            _check_regular_file_not_symlink(sibling)
+                    _img_path, _label_path, meta_path = self._validate_triplet_paths_locked(
+                        sample_id
+                    )
                     record, sample_ts = self._load_record_from_meta_locked(sample_id, meta_path)
                 except (OSError, ValueError):
                     continue
@@ -792,7 +813,7 @@ class TrainingSampleStore:
     def get_sample(self, sample_id: str) -> TrainingSampleRecord | None:
         """Return metadata for a validated sample ID, or None if absent."""
         with self._lock:
-            _img_path, _label_path, meta_path = self._resolve_triplet_paths(sample_id)
+            _img_path, _label_path, meta_path = self._validate_triplet_paths_locked(sample_id)
             try:
                 record, _sample_ts = self._load_record_from_meta_locked(sample_id, meta_path)
             except FileNotFoundError:
@@ -807,12 +828,21 @@ class TrainingSampleStore:
             return img_path
 
     def mark_confirmed(self, sample_id: str) -> TrainingSampleRecord:
-        """Mark a sample confirmed, restoring YOLO pre-labels if previously false_positive."""
+        """Mark a sample confirmed, restoring YOLO pre-labels when absent or false_positive."""
         with self._lock:
-            _img_path, label_path, meta_path = self._resolve_triplet_paths(sample_id)
+            _img_path, label_path, meta_path = self._validate_triplet_paths_locked(sample_id)
             record, sample_ts = self._load_record_from_meta_locked(sample_id, meta_path)
             updated = replace(record, status=CurationStatus.CONFIRMED)
-            if record.status is CurationStatus.FALSE_POSITIVE:
+            label_missing_or_empty = False
+            if record.detections:
+                try:
+                    existing_bytes, _mtime = _read_regular_file_bounded(
+                        label_path, _MAX_LABEL_BYTES
+                    )
+                    label_missing_or_empty = existing_bytes == b""
+                except FileNotFoundError:
+                    label_missing_or_empty = True
+            if record.status is CurationStatus.FALSE_POSITIVE or label_missing_or_empty:
                 restored_labels = _render_labels_from_record(record)
                 return self._replace_label_and_metadata_locked(
                     label_path,
@@ -832,7 +862,7 @@ class TrainingSampleStore:
     def mark_false_positive(self, sample_id: str) -> TrainingSampleRecord:
         """Mark a sample false_positive and rewrite its YOLO label as an empty hard negative."""
         with self._lock:
-            _img_path, label_path, meta_path = self._resolve_triplet_paths(sample_id)
+            _img_path, label_path, meta_path = self._validate_triplet_paths_locked(sample_id)
             record, sample_ts = self._load_record_from_meta_locked(sample_id, meta_path)
             updated = replace(record, status=CurationStatus.FALSE_POSITIVE)
             return self._replace_label_and_metadata_locked(

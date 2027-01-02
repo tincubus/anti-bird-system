@@ -2069,4 +2069,169 @@ def test_pipeline_hourly_cap_harvests_uncertain_and_isolates_error(tmp_path: Pat
     assert cap_events[0].error == "Training sample write failed (OSError)."
 
 
+def test_pipeline_preserves_full_frame_detections_and_skips_uncertain_when_disabled(
+    tmp_path: Path,
+) -> None:
+    base = datetime(2026, 12, 29, 10, 0, 0)
+    clock = VirtualClock(start_wall=base, start_monotonic=0.0)
+    # Zone covers [0, 100] x [0, 100]; outside_bird sits at (110, 50) inside 120x100 frame.
+    config = _make_config(
+        min_detections=1,
+        cooldown_seconds=0.0,
+        max_activations_per_hour=1,
+    ).model_copy(
+        update={
+            "training_samples": TrainingSampleConfig(
+                enabled=True,
+                directory=tmp_path / "samples",
+                uncertain_min_confidence=0.15,
+                uncertain_cooldown_seconds=0.0,
+            )
+        }
+    )
+    sample_store = TrainingSampleStore(
+        config=config.training_samples,
+        detector_config=config.detector,
+        clock=clock,
+    )
+    in_zone_bird = _detection_at(50.0, 50.0, label="bird", confidence=0.92)
+    outside_bird = _detection_at(110.0, 50.0, label="bird", confidence=0.88)
+    uncertain_cat = _detection_at(20.0, 20.0, label="cat", confidence=0.20)
+    recorded_events: list[EventRecord] = []
+
+    class _Sink:
+        def emit(self, record: EventRecord) -> None:
+            recorded_events.append(record)
+
+        def close(self) -> None:
+            pass
+
+    class _Detector:
+        def detect(self, frame: Frame) -> Sequence[Detection]:
+            raise AssertionError("detect() should not be called when enabled")
+
+        def detect_with_uncertain(
+            self,
+            frame: Frame,
+            *,
+            uncertain_min_confidence: float,
+        ) -> tuple[Sequence[Detection], Sequence[Detection]]:
+            if frame.sequence == 0:
+                return (in_zone_bird, outside_bird), ()
+            return (in_zone_bird,), (uncertain_cat,)
+
+    DetectionPipeline(
+        config=config,
+        frame_source=FakeFrameSource(
+            clock,
+            [(base, 0.0), (base + timedelta(seconds=1.0), 1.0)],
+            images=[_clean_textured_bgr(), _clean_textured_bgr()],
+        ),
+        detector=_Detector(),
+        actuator=DryRunActuator(),
+        clock=clock,
+        event_sink=_Sink(),
+        training_sample_store=sample_store,
+    ).run()
+
+    samples, total = sample_store.list_samples()
+    assert total == 2
+    by_category = {s.category: s for s in samples}
+    # TRIGGER keeps full-frame primary detections (both in-zone and outside-zone birds).
+    assert len(by_category[SampleCategory.TRIGGER].detections) == 2
+    # EventRecord retains only policy-relevant in-zone bird.
+    trigger_ev = [e for e in recorded_events if e.event is EventKind.TRIGGER][0]
+    assert len(trigger_ev.bird_detections) == 1
+    # UNCERTAIN on HOURLY_CAP_REACHED includes co-occurring primary bird AND uncertain cat.
+    assert sorted(str(d["label"]) for d in by_category[SampleCategory.UNCERTAIN].detections) == [
+        "bird",
+        "cat",
+    ]
+
+    # Disabled store with uncertain_min_confidence set must NOT call detect_with_uncertain.
+    disabled_store = TrainingSampleStore(
+        config=TrainingSampleConfig(
+            enabled=False,
+            directory=tmp_path / "disabled_samples",
+            uncertain_min_confidence=0.15,
+        ),
+        detector_config=config.detector,
+        clock=clock,
+    )
+
+    class _OnlyDetect:
+        def __init__(self) -> None:
+            self.detect_calls = 0
+
+        def detect(self, frame: Frame) -> Sequence[Detection]:
+            self.detect_calls += 1
+            return ()
+
+        def detect_with_uncertain(
+            self,
+            frame: Frame,
+            *,
+            uncertain_min_confidence: float,
+        ) -> tuple[Sequence[Detection], Sequence[Detection]]:
+            raise AssertionError("detect_with_uncertain must not run when store is disabled")
+
+    only_detect = _OnlyDetect()
+    DetectionPipeline(
+        config=config,
+        frame_source=FakeFrameSource(clock, [(base, 0.0)], images=[_clean_textured_bgr()]),
+        detector=only_detect,
+        actuator=DryRunActuator(),
+        clock=clock,
+        training_sample_store=disabled_store,
+    ).run()
+    assert only_detect.detect_calls == 1
+    assert not (tmp_path / "disabled_samples").exists()
+
+
+@pytest.mark.parametrize("exc_type", [RuntimeError, ValueError])
+def test_pipeline_isolates_runtime_and_value_errors_from_training_sample_store(
+    tmp_path: Path,
+    exc_type: type[Exception],
+) -> None:
+    base = datetime(2026, 12, 29, 10, 0, 0)
+    clock = VirtualClock(start_wall=base, start_monotonic=0.0)
+    config = _make_config(min_detections=1, cooldown_seconds=0.0)
+    events: list[EventRecord] = []
+
+    class _Sink:
+        def emit(self, record: EventRecord) -> None:
+            events.append(record)
+
+        def close(self) -> None:
+            pass
+
+    class _RaisingStore(TrainingSampleStore):
+        def save_sample(
+            self,
+            frame: Frame,
+            category: SampleCategory,
+            detections: Sequence[Detection],
+            *,
+            timestamp: datetime | None = None,
+        ) -> TrainingSampleRecord | None:
+            raise exc_type("boom")
+
+    summary = DetectionPipeline(
+        config=config,
+        frame_source=FakeFrameSource(clock, [(base, 0.0)], images=[_clean_textured_bgr()]),
+        detector=ScriptedDetector({0: (_detection_at(50.0, 50.0),)}),
+        actuator=DryRunActuator(),
+        clock=clock,
+        event_sink=_Sink(),
+        training_sample_store=_RaisingStore(
+            config=TrainingSampleConfig(enabled=True, directory=tmp_path / "samples"),
+            detector_config=config.detector,
+            clock=clock,
+        ),
+    ).run()
+
+    assert summary.pulses_fired == 1
+    assert events[0].error == f"Training sample write failed ({exc_type.__name__})."
+
+
 
