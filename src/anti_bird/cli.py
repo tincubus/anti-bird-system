@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import math
+import re
 import signal
 import threading
 import time
@@ -37,6 +38,7 @@ from anti_bird.model_validator import (
     ClassRole,
     ModelValidationError,
     ModelValidationReport,
+    redact_path_text,
     validate_model,
 )
 from anti_bird.observability import EventKind, JsonlEventSink, SnapshotStore
@@ -652,12 +654,11 @@ def _format_class_map(class_map: Mapping[int, str]) -> str:
     return ", ".join(f"{class_id}: {label}" for class_id, label in sorted(class_map.items()))
 
 
-def _is_ungated_veto(role: ClassRole, *, is_gated: bool) -> bool:
-    return role == "veto" and not is_gated
+_URL_PREFIX_RE = re.compile(r"(?i)\A[a-z][a-z0-9+.-]+://?")
 
 
 def _format_class_role(role: ClassRole, *, is_gated: bool) -> str:
-    if _is_ungated_veto(role, is_gated=is_gated):
+    if role == "veto" and not is_gated:
         return "veto (ungated)"
     return role
 
@@ -667,7 +668,7 @@ def _echo_evaluation_table(report: ModelValidationReport) -> None:
     if evaluation is None:
         return
     typer.echo(
-        f"Validation dataset: {redact_urls_in_text(str(evaluation.val_dir))} "
+        f"Validation dataset: {redact_path_text(str(evaluation.val_dir))} "
         f"({evaluation.layout}, {evaluation.images_evaluated} images, "
         f"IoU >= {evaluation.iou_threshold:.2f})"
     )
@@ -714,7 +715,7 @@ def _echo_evaluation_table(report: ModelValidationReport) -> None:
             typer.echo(
                 f"Safety Veto Recall Gate: PASS "
                 f"(threshold {evaluation.min_veto_recall:.3f}; "
-                "0 gated classes present in dataset)"
+                "0 gated class GT instances in dataset)"
             )
         else:
             typer.echo(
@@ -722,22 +723,22 @@ def _echo_evaluation_table(report: ModelValidationReport) -> None:
             )
 
 
-def _echo_validation_report(report: ModelValidationReport) -> None:
+def _echo_validation_report(report: ModelValidationReport, app_config: AppConfig) -> None:
     layout_desc = (
         "canonical (1, 4+C, N)"
         if report.contract.output_layout == "canonical"
         else "transposed (1, N, 4+C)"
     )
-    ungated_suffix = ""
-    if report.evaluation is not None:
-        ungated = [
-            m.label
-            for m in report.evaluation.class_metrics
-            if _is_ungated_veto(m.role, is_gated=m.is_gated)
-        ]
-        if ungated:
-            ungated_suffix = f" (ungated: {', '.join(ungated)})"
-    typer.echo(f"Model: {redact_urls_in_text(str(report.model_path))}")
+    gated_labels = set(app_config.safety_veto.veto_labels) & set(report.veto_class_ids.values())
+    ungated = list(
+        dict.fromkeys(
+            label
+            for _class_id, label in sorted(report.veto_class_ids.items())
+            if label not in gated_labels
+        )
+    )
+    ungated_suffix = f" (ungated: {', '.join(ungated)})" if ungated else ""
+    typer.echo(f"Model: {redact_path_text(str(report.model_path))}")
     typer.echo("Contract: PASS")
     typer.echo(f"Provider: {', '.join(report.contract.providers)}")
     typer.echo(f"Input: {report.contract.input_type} {list(report.contract.input_shape)}")
@@ -756,9 +757,10 @@ def _echo_validation_report(report: ModelValidationReport) -> None:
 
 
 def _parse_local_path(raw: str, flag_name: str) -> Path:
-    redacted = redact_urls_in_text(raw)
-    if redacted != raw:
-        raise ModelValidationError(f"{flag_name} must be a local path, not a URL: {redacted}")
+    if _URL_PREFIX_RE.match(raw.strip()):
+        raise ModelValidationError(
+            f"{flag_name} must be a local path, not a URL: {redact_path_text(raw)}"
+        )
     return Path(raw)
 
 
@@ -813,10 +815,10 @@ def validate_model_command(
             benchmark_runs=benchmark_runs,
         )
     except (ModelValidationError, OSError, ValueError) as exc:
-        typer.echo(f"Error: {redact_urls_in_text(str(exc))}", err=True)
+        typer.echo(f"Error: {redact_path_text(str(exc))}", err=True)
         raise typer.Exit(code=1) from exc
 
-    _echo_validation_report(report)
+    _echo_validation_report(report, app_config)
     if not report.passed:
         raise typer.Exit(code=1)
 

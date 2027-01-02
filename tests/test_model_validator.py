@@ -313,12 +313,12 @@ def test_validate_model_rejects_non_finite_output_and_out_of_bounds_classes(
     # Realistic canonical AND transposed models with too few features and many anchors must NOT
     # silently flip layout and pass.
     for shape, expected_layout in [
-        ((1, 6, 8400), "appears to be canonical"),
-        ((1, 5, 525), "appears to be canonical"),
-        ((1, 3, 8400), "appears to be canonical"),
-        ((1, 8400, 6), "appears to be transposed"),
-        ((1, 525, 5), "appears to be transposed"),
-        ((1, 8400, 3), "appears to be transposed"),
+        ((1, 6, 8400), "appears to be canonical.*class"),
+        ((1, 5, 525), "appears to be canonical.*class"),
+        ((1, 3, 8400), r"appears to be canonical.*with only 3 feature\(s\)"),
+        ((1, 8400, 6), "appears to be transposed.*class"),
+        ((1, 525, 5), "appears to be transposed.*class"),
+        ((1, 8400, 3), r"appears to be transposed.*with only 3 feature\(s\)"),
     ]:
         oob_path = write_constant_yolo_model(
             tmp_path / f"oob_{shape[1]}x{shape[2]}.onnx",
@@ -328,13 +328,22 @@ def test_validate_model_rejects_non_finite_output_and_out_of_bounds_classes(
         with pytest.raises(ModelValidationError, match=expected_layout):
             validate_model(cfg, oob_path, warmup=0, benchmark_runs=1)
 
-    # Missing model file with embedded URL credentials must redact secrets even after Path
-    # collapses "//" to "/" and must clear __cause__.
-    with pytest.raises(ModelValidationError, match="not found") as exc_info:
-        validate_model(cfg, Path("rtsp://myuser:super-secret@192.168.1.5/model.onnx"))
-    assert "super-secret" not in str(exc_info.value)
-    assert "myuser" not in str(exc_info.value)
-    assert exc_info.value.__cause__ is None
+    # Missing model file with embedded URL secrets must redact secrets even after Path
+    # collapses "//" to "/" (including query, matrix, fragment, and "/" in userinfo).
+    for raw_url, secret in [
+        ("rtsp://myuser:super-secret@192.168.1.5/model.onnx", "super-secret"),
+        ("https://example.com/m.onnx?token=secret123", "secret123"),
+        ("https://example.com/m.onnx?api_key=secret456&x=1", "secret456"),
+        ("https://example.com/m.onnx;sessionid=secret789", "secret789"),
+        ("https://example.com/m.onnx#secretfrag", "secretfrag"),
+        ("s3://bucket/key?X-Amz-Signature=sig&token=tok999", "tok999"),
+        ("rtsp://user:pa/ss@10.0.0.1/m.onnx", "pa/ss"),
+        ("file:///tmp/user:filesecret@host/m.onnx", "filesecret"),
+    ]:
+        with pytest.raises(ModelValidationError, match="not found") as exc_info:
+            validate_model(cfg, Path(raw_url))
+        assert secret not in str(exc_info.value), f"Leaked {secret!r} from {raw_url!r}"
+        assert exc_info.value.__cause__ is None
 
 
 def test_validate_model_enforces_app_config_label_checks_when_model_path_omitted(
@@ -580,6 +589,12 @@ def test_validate_model_clamps_edge_yolo_boxes_and_rejects_bad_datasets(tmp_path
     _write_image(broken_val / "images" / "val" / "a.jpg")
     with pytest.raises(ModelValidationError, match="labels"):
         validate_model(cfg, model_path, val_dir=broken_val, warmup=0, benchmark_runs=1)
+
+    # Orphan labels/val without images/val
+    orphan_lbl = tmp_path / "orphan_lbl"
+    _write_label(orphan_lbl / "labels" / "val" / "a.txt", "")
+    with pytest.raises(ModelValidationError, match="images/val"):
+        validate_model(cfg, model_path, val_dir=orphan_lbl, warmup=0, benchmark_runs=1)
 
     # Duplicate stem collision
     dup_dir = tmp_path / "dup_val"
@@ -904,21 +919,21 @@ def test_cli_validate_model_redacts_urls_and_handles_zero_gated_or_zero_gt_state
     model_path, val_dir = _write_veto_recall_fixture(tmp_path, "gate_states.onnx")
     cfg_path = _write_config(tmp_path)
 
-    # Credentialed URL passed as --model or --val-dir must be redacted before Path normalization.
-    bad_model = CliRunner().invoke(
-        app,
-        [
-            "validate-model",
-            "--config",
-            str(cfg_path),
-            "--model",
-            "rtsp://camuser:top-secret@192.168.1.9/model.onnx",
-        ],
-    )
-    assert bad_model.exit_code == 1
-    assert "top-secret" not in bad_model.output
-    assert "camuser" not in bad_model.output
-    assert "rtsp://***:***@" in bad_model.output
+    # Uncredentialed, credentialed, and single-slash URLs must be rejected loudly as URLs.
+    for url_arg in [
+        "rtsp://camuser:top-secret@192.168.1.9/model.onnx",
+        "rtsp:/camuser:top-secret@192.168.1.9/model.onnx",
+        "https://example.com/model.onnx",
+        "https:/example.com/model.onnx?token=top-secret",
+    ]:
+        bad_model = CliRunner().invoke(
+            app,
+            ["validate-model", "--config", str(cfg_path), "--model", url_arg],
+        )
+        assert bad_model.exit_code == 1
+        assert "must be a local path, not a URL" in bad_model.output
+        assert "top-secret" not in bad_model.output
+        assert "camuser" not in bad_model.output
 
     bad_val = CliRunner().invoke(
         app,
@@ -933,6 +948,7 @@ def test_cli_validate_model_redacts_urls_and_handles_zero_gated_or_zero_gt_state
         ],
     )
     assert bad_val.exit_code == 1
+    assert "must be a local path, not a URL" in bad_val.output
     assert "top-secret" not in bad_val.output
     assert "camuser" not in bad_val.output
     assert "rtsp://***:***@" in bad_val.output
@@ -991,6 +1007,29 @@ def test_cli_validate_model_redacts_urls_and_handles_zero_gated_or_zero_gt_state
     assert not_enforced.exit_code == 0, not_enforced.output
     assert "NOT ENFORCED" in not_enforced.output
 
+    # Contract-only run with narrowed veto_labels also notes (ungated: person) in the header.
+    narrow_cfg = tmp_path / "narrow.yaml"
+    narrow_cfg.write_text(
+        _BASE_CONFIG_YAML.replace("    - person\n    - cat\n", "    - cat\n"),
+        encoding="utf-8",
+    )
+    contract_only_narrow = CliRunner().invoke(
+        app,
+        [
+            "validate-model",
+            "--config",
+            str(narrow_cfg),
+            "--model",
+            str(model_path),
+            "--warmup",
+            "0",
+            "--benchmark-runs",
+            "1",
+        ],
+    )
+    assert contract_only_narrow.exit_code == 0, contract_only_narrow.output
+    assert "(ungated: person)" in contract_only_narrow.output
+
     # Gated classes configured, but 0 gated GT instances in dataset -> explicit PASS note.
     zero_gt_result = CliRunner().invoke(
         app,
@@ -1009,4 +1048,4 @@ def test_cli_validate_model_redacts_urls_and_handles_zero_gated_or_zero_gt_state
         ],
     )
     assert zero_gt_result.exit_code == 0, zero_gt_result.output
-    assert "0 gated classes present in dataset" in zero_gt_result.output
+    assert "0 gated class GT instances in dataset" in zero_gt_result.output

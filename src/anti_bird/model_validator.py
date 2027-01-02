@@ -32,7 +32,7 @@ _NON_NEG_INT_PATTERN = re.compile(r"[0-9]+")
 # features from silently flipping layout in either direction, while keeping small transposed
 # COCO-sized fixtures like (1, 5, 84) valid.
 _MAX_AMBIGUOUS_SMALL_FEATURE_AXIS = 256
-_COLLAPSED_SCHEME_URL_RE = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*):/(?=[^/\s]*@)")
+_COLLAPSED_SCHEME_URL_RE = re.compile(r"(?i)\b([a-z][a-z0-9+.-]+):/(?!/)[^\s]+")
 
 YoloLayout = Literal["images/val + labels/val", "images + labels", "flat"]
 _YOLO_LAYOUT_CANDIDATES: tuple[tuple[YoloLayout, Path, Path], ...] = (
@@ -43,10 +43,19 @@ _YOLO_LAYOUT_CANDIDATES: tuple[tuple[YoloLayout, Path, Path], ...] = (
 ClassRole = Literal["bird", "veto"]
 
 
-def _redact_text(text: str) -> str:
+def redact_path_text(text: str) -> str:
     """Redact credentialed URLs, including single-slash forms collapsed by pathlib.Path."""
-    expanded = _COLLAPSED_SCHEME_URL_RE.sub(r"\1://", text)
-    return redact_urls_in_text(expanded)
+
+    def _expand_and_redact(match: re.Match[str]) -> str:
+        original = match.group(0)
+        if not any(ch in original for ch in "@?;#"):
+            return original
+        scheme_end = match.end(1) - match.start(0)
+        expanded = f"{original[:scheme_end]}://{original[scheme_end + 2:]}"
+        redacted = redact_urls_in_text(expanded)
+        return redacted if redacted != expanded else original
+
+    return redact_urls_in_text(_COLLAPSED_SCHEME_URL_RE.sub(_expand_and_redact, text))
 
 
 class ModelValidationError(ValueError):
@@ -245,6 +254,11 @@ def _resolve_yolo_dirs(val_dir: Path) -> tuple[YoloLayout, Path, Path]:
                     f"{images_rel.as_posix()}: {labels_dir}"
                 )
             return layout, images_dir, labels_dir
+        if os.path.lexists(labels_dir):
+            raise ModelValidationError(
+                f"Expected matching {images_rel.as_posix()} directory alongside "
+                f"{labels_rel.as_posix()}: {images_dir}"
+            )
 
     return "flat", val_dir, val_dir
 
@@ -518,7 +532,7 @@ def validate_model(
     try:
         validated_config = config.with_model_path(resolved_model_path)
     except ValueError as exc:
-        raise ModelValidationError(_redact_text(str(exc))) from None
+        raise ModelValidationError(redact_path_text(str(exc))) from None
 
     detector_config = validated_config.detector
     configured_class_ids: dict[int, str] = {
@@ -531,7 +545,7 @@ def validate_model(
         detector = OnnxYoloDetector(detector_config)
         contract = detector.probe_contract(dummy_frame)
     except (OSError, ValueError) as exc:
-        raise ModelValidationError(_redact_text(str(exc))) from None
+        raise ModelValidationError(redact_path_text(str(exc))) from None
 
     _check_class_count_layout_ambiguity(contract, configured_class_ids)
 
@@ -555,12 +569,12 @@ def validate_model(
             else None
         )
     except ModelValidationError as exc:
-        redacted = _redact_text(str(exc))
+        redacted = redact_path_text(str(exc))
         if redacted != str(exc):
             raise ModelValidationError(redacted) from None
         raise
     except (OSError, ValueError) as exc:
-        raise ModelValidationError(_redact_text(str(exc))) from None
+        raise ModelValidationError(redact_path_text(str(exc))) from None
 
     return ModelValidationReport(
         model_path=resolved_model_path,
