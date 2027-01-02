@@ -1,0 +1,692 @@
+"""Tests for zero-PyTorch YOLO dataset packaging and hard-negative export CLI."""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+import tarfile
+from datetime import UTC, datetime
+from pathlib import Path
+
+import numpy as np
+import pytest
+import yaml
+from typer.testing import CliRunner
+
+from anti_bird.cli import app
+from anti_bird.config import AppConfig, load_config
+from anti_bird.dataset_export import DatasetExportError, export_dataset
+from anti_bird.domain import BoundingBox, Detection, Frame
+from anti_bird.training_samples import SampleCategory, TrainingSampleRecord, TrainingSampleStore
+
+_BASE_CONFIG_YAML = """
+protected_zone:
+  vertices:
+    - { x: 0, y: 0 }
+    - { x: 100, y: 0 }
+    - { x: 100, y: 100 }
+    - { x: 0, y: 100 }
+confirmed_presence:
+  min_detections: 2
+  window_seconds: 5.0
+active_window:
+  start: "00:00"
+  end: "00:00"
+cooldown_seconds: 60.0
+max_activations_per_hour: 5
+pulse:
+  min_on_seconds: 3.0
+  max_on_seconds: 5.0
+  min_off_seconds: 3.0
+  max_off_seconds: 4.5
+  min_segments: 1
+  max_segments: 2
+detector:
+  input_size: 64
+  confidence_threshold: 0.5
+  iou_threshold: 0.45
+  bird_class_ids:
+    14: bird
+  veto_class_ids:
+    0: person
+    15: cat
+    16: dog
+safety_veto:
+  enabled: true
+  veto_labels:
+    - person
+    - cat
+    - dog
+training_samples:
+  enabled: true
+  directory: training_samples
+""".lstrip()
+
+
+class _FixedClock:
+    def __init__(self, moment: datetime) -> None:
+        self._moment = moment
+        self._mono = 0.0
+
+    def now(self) -> datetime:
+        return self._moment
+
+    def monotonic(self) -> float:
+        return self._mono
+
+
+def _write_config(tmp_path: Path, content: str = _BASE_CONFIG_YAML) -> Path:
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text(content, encoding="utf-8")
+    return cfg
+
+
+def _make_store(config: AppConfig) -> TrainingSampleStore:
+    clock = _FixedClock(datetime(2027, 1, 2, 12, 0, 0, tzinfo=UTC))
+    return TrainingSampleStore(config.training_samples, config.detector, clock)
+
+
+def _save_sample(
+    store: TrainingSampleStore,
+    *,
+    category: SampleCategory,
+    detections: list[Detection],
+    value: int = 10,
+    minute: int = 0,
+    second: int = 0,
+) -> TrainingSampleRecord:
+    image = np.full((64, 64, 3), value, dtype=np.uint8)
+    ts = datetime(2027, 1, 2, 12, minute, second, tzinfo=UTC)
+    frame = Frame(image=image, timestamp=ts, monotonic_time=float(minute * 60 + second), sequence=0)
+    record = store.save_sample(frame, category, detections, timestamp=ts)
+    assert record is not None
+    return record
+
+
+def _det(
+    label: str,
+    confidence: float = 0.9,
+    box: tuple[float, float, float, float] = (8, 8, 40, 40),
+) -> Detection:
+    x1, y1, x2, y2 = box
+    return Detection(
+        label=label,
+        confidence=confidence,
+        box=BoundingBox(x1=x1, y1=y1, x2=x2, y2=y2),
+    )
+
+
+def test_export_dataset_directory_layout_and_data_yaml(tmp_path: Path) -> None:
+    cfg_path = _write_config(tmp_path)
+    config = load_config(cfg_path)
+    store = _make_store(config)
+
+    s1 = _save_sample(
+        store,
+        category=SampleCategory.TRIGGER,
+        detections=[_det("bird")],
+        value=10,
+        second=1,
+    )
+    s2 = _save_sample(
+        store,
+        category=SampleCategory.SAFETY_VETO,
+        detections=[_det("person")],
+        value=20,
+        second=2,
+    )
+    s3 = _save_sample(
+        store,
+        category=SampleCategory.SAFETY_VETO,
+        detections=[_det("cat")],
+        value=30,
+        second=3,
+    )
+    s4 = _save_sample(
+        store,
+        category=SampleCategory.SAFETY_VETO,
+        detections=[_det("dog")],
+        value=40,
+        second=4,
+    )
+    s5 = _save_sample(
+        store,
+        category=SampleCategory.TRIGGER,
+        detections=[_det("bird")],
+        value=50,
+        second=5,
+    )
+    expected_ids = {s1.sample_id, s2.sample_id, s3.sample_id, s4.sample_id, s5.sample_id}
+
+    out_dir = tmp_path / "dataset_out"
+    runner = CliRunner()
+    result = runner.invoke(
+        app,
+        ["export-dataset", "--config", str(cfg_path), "--output", str(out_dir)],
+    )
+
+    assert result.exit_code == 0, result.output
+    data_yaml_path = out_dir / "data.yaml"
+    assert data_yaml_path.is_file()
+    descriptor = yaml.safe_load(data_yaml_path.read_text(encoding="utf-8"))
+    assert descriptor == {
+        "path": ".",
+        "train": "images/train",
+        "val": "images/val",
+        "names": {0: "person", 14: "bird", 15: "cat", 16: "dog"},
+    }
+    assert list(descriptor["names"].keys()) == [0, 14, 15, 16]
+
+    train_imgs = sorted(p.stem for p in (out_dir / "images" / "train").iterdir())
+    val_imgs = sorted(p.stem for p in (out_dir / "images" / "val").iterdir())
+    train_lbls = sorted(p.stem for p in (out_dir / "labels" / "train").iterdir())
+    val_lbls = sorted(p.stem for p in (out_dir / "labels" / "val").iterdir())
+    assert len(train_imgs) == 4
+    assert len(val_imgs) == 1
+    assert train_imgs == train_lbls
+    assert val_imgs == val_lbls
+    assert set(train_imgs) | set(val_imgs) == expected_ids
+    assert "train: 4" in result.stdout
+    assert "val: 1" in result.stdout
+    assert "WARNING:" not in result.output
+
+
+@pytest.mark.parametrize("suffix", [".tar.gz", ".tgz"])
+def test_export_dataset_archive_layout_and_determinism(tmp_path: Path, suffix: str) -> None:
+    cfg_path = _write_config(tmp_path)
+    config = load_config(cfg_path)
+    store = _make_store(config)
+
+    for idx, label in enumerate(("bird", "person", "cat", "dog", "bird"), start=1):
+        _save_sample(
+            store,
+            category=SampleCategory.TRIGGER if label == "bird" else SampleCategory.SAFETY_VETO,
+            detections=[_det(label)],
+            value=idx * 10,
+            second=idx,
+        )
+
+    archive_a = tmp_path / f"export_a{suffix}"
+    archive_b = tmp_path / f"export_b{suffix}"
+    runner = CliRunner()
+
+    res_a = runner.invoke(
+        app,
+        ["export-dataset", "--config", str(cfg_path), "--output", str(archive_a), "--seed", "99"],
+    )
+    res_b = runner.invoke(
+        app,
+        ["export-dataset", "--config", str(cfg_path), "--output", str(archive_b), "--seed", "99"],
+    )
+
+    assert res_a.exit_code == 0, res_a.output
+    assert res_b.exit_code == 0, res_b.output
+    assert "(archive)" in res_a.stdout
+    assert archive_a.read_bytes() == archive_b.read_bytes()
+
+    with tarfile.open(archive_a, "r:gz") as tf:
+        members = tf.getmembers()
+        names = [m.name for m in members]
+        assert names == sorted(names)
+        for name in names:
+            assert not name.startswith("/")
+            assert ".." not in name.split("/")
+            assert "\\" not in name
+        assert "data.yaml" in names
+        data_member = tf.extractfile("data.yaml")
+        assert data_member is not None
+        descriptor = yaml.safe_load(data_member.read().decode("utf-8"))
+        assert descriptor["names"] == {0: "person", 14: "bird", 15: "cat", 16: "dog"}
+        train_imgs = [n for n in names if n.startswith("images/train/") and n.endswith(".jpg")]
+        val_imgs = [n for n in names if n.startswith("images/val/") and n.endswith(".jpg")]
+        train_lbls = [n for n in names if n.startswith("labels/train/") and n.endswith(".txt")]
+        val_lbls = [n for n in names if n.startswith("labels/val/") and n.endswith(".txt")]
+        assert len(train_imgs) == 4
+        assert len(val_imgs) == 1
+        assert len(train_lbls) == 4
+        assert len(val_lbls) == 1
+
+
+def test_export_dataset_archive_failure_preserves_existing_archive(tmp_path: Path) -> None:
+    cfg_path = _write_config(tmp_path)
+    config = load_config(cfg_path)
+    store = _make_store(config)
+    sample = _save_sample(
+        store,
+        category=SampleCategory.TRIGGER,
+        detections=[_det("bird")],
+        second=1,
+    )
+
+    archive_path = tmp_path / "existing.tar.gz"
+    sentinel = b"existing-archive-sentinel"
+    archive_path.write_bytes(sentinel)
+
+    # Corrupt the sample label so export fails mid-flight after listing samples.
+    label_path = config.training_samples.directory / sample.label_filename
+    label_path.write_text("not-a-valid-yolo-line\n", encoding="utf-8")
+
+    runner = CliRunner()
+    result = runner.invoke(
+        app,
+        ["export-dataset", "--config", str(cfg_path), "--output", str(archive_path)],
+    )
+
+    assert result.exit_code != 0
+    assert archive_path.read_bytes() == sentinel
+    assert not list(tmp_path.glob(".tmp_export_*"))
+
+
+def test_export_dataset_reproducible_seeded_split_and_small_n(tmp_path: Path) -> None:
+    cfg_path = _write_config(tmp_path)
+    config = load_config(cfg_path)
+    store = _make_store(config)
+
+    # Start with n == 1: single sample goes to train, val dirs exist and stay empty.
+    _save_sample(store, category=SampleCategory.TRIGGER, detections=[_det("bird")], second=1)
+    runner = CliRunner()
+    one_dir = tmp_path / "one"
+    res_one = runner.invoke(
+        app,
+        ["export-dataset", "--config", str(cfg_path), "--output", str(one_dir)],
+    )
+    assert res_one.exit_code == 0, res_one.output
+    assert len(list((one_dir / "images" / "train").iterdir())) == 1
+    assert len(list((one_dir / "images" / "val").iterdir())) == 0
+    assert (one_dir / "images" / "val").is_dir()
+    assert (one_dir / "labels" / "val").is_dir()
+
+    # Add a second sample -> n == 2 splits 1 train / 1 val even at default val_ratio=0.2.
+    _save_sample(store, category=SampleCategory.TRIGGER, detections=[_det("bird")], second=2)
+    two_dir = tmp_path / "two"
+    res_two = runner.invoke(
+        app,
+        ["export-dataset", "--config", str(cfg_path), "--output", str(two_dir)],
+    )
+    assert res_two.exit_code == 0, res_two.output
+    assert len(list((two_dir / "images" / "train").iterdir())) == 1
+    assert len(list((two_dir / "images" / "val").iterdir())) == 1
+
+    # Add 58 more samples (60 total > default store list limit=50) to verify full pagination
+    # and reproducible seeded splits.
+    for idx in range(3, 61):
+        _save_sample(
+            store,
+            category=SampleCategory.TRIGGER,
+            detections=[_det("bird")],
+            minute=idx // 60,
+            second=idx % 60,
+        )
+
+    out_s1_a = tmp_path / "s1_a"
+    out_s1_b = tmp_path / "s1_b"
+    out_s2 = tmp_path / "s2"
+    for dest, seed in ((out_s1_a, "42"), (out_s1_b, "42"), (out_s2, "123")):
+        res = runner.invoke(
+            app,
+            [
+                "export-dataset",
+                "--config",
+                str(cfg_path),
+                "--output",
+                str(dest),
+                "--val-ratio",
+                "0.2",
+                "--seed",
+                seed,
+            ],
+        )
+        assert res.exit_code == 0, res.output
+
+    train_a = sorted(p.name for p in (out_s1_a / "images" / "train").iterdir())
+    val_a = sorted(p.name for p in (out_s1_a / "images" / "val").iterdir())
+    train_b = sorted(p.name for p in (out_s1_b / "images" / "train").iterdir())
+    val_b = sorted(p.name for p in (out_s1_b / "images" / "val").iterdir())
+    train_s2 = sorted(p.name for p in (out_s2 / "images" / "train").iterdir())
+    val_s2 = sorted(p.name for p in (out_s2 / "images" / "val").iterdir())
+
+    assert len(train_a) == 48
+    assert len(val_a) == 12
+    assert len(train_a) + len(val_a) == 60
+    assert train_a == train_b
+    assert val_a == val_b
+    assert (train_a, val_a) != (train_s2, val_s2)
+    assert set(train_a) | set(val_a) == set(train_s2) | set(val_s2)
+
+
+def test_export_dataset_curated_only_and_hard_negative_preservation(tmp_path: Path) -> None:
+    cfg_path = _write_config(tmp_path)
+    config = load_config(cfg_path)
+    store = _make_store(config)
+
+    confirmed_bird = _save_sample(
+        store,
+        category=SampleCategory.TRIGGER,
+        detections=[_det("bird")],
+        second=1,
+    )
+    store.mark_confirmed(confirmed_bird.sample_id)
+
+    confirmed_person = _save_sample(
+        store,
+        category=SampleCategory.SAFETY_VETO,
+        detections=[_det("person")],
+        second=2,
+    )
+    store.mark_confirmed(confirmed_person.sample_id)
+
+    hard_negative = _save_sample(
+        store,
+        category=SampleCategory.UNCERTAIN,
+        detections=[_det("bird", confidence=0.35)],
+        second=3,
+    )
+    store.mark_false_positive(hard_negative.sample_id)
+
+    unreviewed = _save_sample(
+        store,
+        category=SampleCategory.SAFETY_VETO,
+        detections=[_det("cat"), _det("dog")],
+        second=4,
+    )
+
+    out_dir = tmp_path / "curated_out"
+    runner = CliRunner()
+    result = runner.invoke(
+        app,
+        [
+            "export-dataset",
+            "--config",
+            str(cfg_path),
+            "--output",
+            str(out_dir),
+            "--curated-only",
+            "--val-ratio",
+            "0.3",
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    exported_ids = {
+        p.stem for p in (out_dir / "images" / "train").iterdir()
+    } | {
+        p.stem for p in (out_dir / "images" / "val").iterdir()
+    }
+    assert exported_ids == {
+        confirmed_bird.sample_id,
+        confirmed_person.sample_id,
+        hard_negative.sample_id,
+    }
+    assert unreviewed.sample_id not in exported_ids
+
+    # Hard negative must be preserved with an empty 0-byte .txt file.
+    hn_labels = [
+        p
+        for p in (
+            out_dir / "labels" / "train" / hard_negative.label_filename,
+            out_dir / "labels" / "val" / hard_negative.label_filename,
+        )
+        if p.exists()
+    ]
+    assert len(hn_labels) == 1
+    assert hn_labels[0].read_bytes() == b""
+
+    assert "Total samples: 3" in result.stdout
+    assert "Curated samples: 3" in result.stdout
+    assert "Hard negatives (false_positive): 1" in result.stdout
+    # cat and dog only appeared in the excluded unreviewed sample -> loud warning required.
+    assert "WARNING:" in result.stderr
+    assert "15: cat" in result.stderr
+    assert "16: dog" in result.stderr
+    assert "0: person" not in result.stderr
+
+
+def test_export_dataset_custom_class_ids_and_image_fidelity(tmp_path: Path) -> None:
+    custom_yaml = """
+protected_zone:
+  vertices:
+    - { x: 0, y: 0 }
+    - { x: 100, y: 0 }
+    - { x: 100, y: 100 }
+    - { x: 0, y: 100 }
+confirmed_presence:
+  min_detections: 2
+  window_seconds: 5.0
+active_window:
+  start: "00:00"
+  end: "00:00"
+cooldown_seconds: 60.0
+max_activations_per_hour: 5
+pulse:
+  min_on_seconds: 3.0
+  max_on_seconds: 5.0
+  min_off_seconds: 3.0
+  max_off_seconds: 4.5
+  min_segments: 1
+  max_segments: 2
+detector:
+  input_size: 64
+  confidence_threshold: 0.5
+  iou_threshold: 0.45
+  bird_class_ids:
+    42: pigeon
+    7: sparrow
+  veto_class_ids:
+    99: person
+    105: cat
+safety_veto:
+  enabled: true
+  veto_labels:
+    - person
+    - cat
+training_samples:
+  enabled: true
+  directory: training_samples
+""".lstrip()
+    cfg_path = _write_config(tmp_path, custom_yaml)
+    config = load_config(cfg_path)
+    store = _make_store(config)
+
+    s1 = _save_sample(
+        store,
+        category=SampleCategory.TRIGGER,
+        detections=[_det("pigeon", box=(0, 0, 32, 32)), _det("sparrow", box=(32, 32, 64, 64))],
+        value=12,
+        second=1,
+    )
+    s2 = _save_sample(
+        store,
+        category=SampleCategory.SAFETY_VETO,
+        detections=[_det("person", box=(4, 4, 60, 60))],
+        value=24,
+        second=2,
+    )
+    original_img_bytes = store.get_image_path(s1.sample_id).read_bytes()
+
+    out_dir = tmp_path / "custom_out"
+    runner = CliRunner()
+    result = runner.invoke(
+        app,
+        ["export-dataset", "--config", str(cfg_path), "--output", str(out_dir)],
+    )
+
+    assert result.exit_code == 0, result.output
+    descriptor = yaml.safe_load((out_dir / "data.yaml").read_text(encoding="utf-8"))
+    assert descriptor["names"] == {7: "sparrow", 42: "pigeon", 99: "person", 105: "cat"}
+    assert list(descriptor["names"].keys()) == [7, 42, 99, 105]
+
+    all_labels = {
+        p.stem: p.read_text(encoding="utf-8").strip().splitlines()
+        for split in ("train", "val")
+        for p in (out_dir / "labels" / split).iterdir()
+    }
+    assert [line.split()[0] for line in all_labels[s1.sample_id]] == ["42", "7"]
+    assert [line.split()[0] for line in all_labels[s2.sample_id]] == ["99"]
+
+    exported_s1_img = [
+        p
+        for p in (
+            out_dir / "images" / "train" / s1.image_filename,
+            out_dir / "images" / "val" / s1.image_filename,
+        )
+        if p.exists()
+    ]
+    assert len(exported_s1_img) == 1
+    assert exported_s1_img[0].read_bytes() == original_img_bytes
+
+    assert "WARNING:" in result.stderr
+    assert "105: cat" in result.stderr
+    assert "99: person" not in result.stderr
+
+
+@pytest.mark.parametrize("bad_ratio", ["0", "0.0", "1", "1.0", "-0.1", "1.5", "nan", "inf", "-inf"])
+def test_export_dataset_rejects_invalid_val_ratio_cli(tmp_path: Path, bad_ratio: str) -> None:
+    cfg_path = _write_config(tmp_path)
+    config = load_config(cfg_path)
+    store = _make_store(config)
+    _save_sample(store, category=SampleCategory.TRIGGER, detections=[_det("bird")], second=1)
+
+    out_dir = tmp_path / "bad_ratio_out"
+    runner = CliRunner()
+    result = runner.invoke(
+        app,
+        [
+            "export-dataset",
+            "--config",
+            str(cfg_path),
+            "--output",
+            str(out_dir),
+            "--val-ratio",
+            bad_ratio,
+        ],
+    )
+
+    assert result.exit_code != 0
+    assert "val_ratio" in result.stderr
+    assert not out_dir.exists()
+
+
+def test_export_dataset_rejects_bool_parameters_module_api(tmp_path: Path) -> None:
+    cfg_path = _write_config(tmp_path)
+    config = load_config(cfg_path)
+    store = _make_store(config)
+    _save_sample(store, category=SampleCategory.TRIGGER, detections=[_det("bird")], second=1)
+
+    with pytest.raises(DatasetExportError, match="val_ratio"):
+        export_dataset(config, tmp_path / "out_a", val_ratio=True)
+    with pytest.raises(DatasetExportError, match="seed"):
+        export_dataset(config, tmp_path / "out_b", seed=True)
+
+
+def test_export_dataset_rejects_empty_and_missing_selections(tmp_path: Path) -> None:
+    cfg_path = _write_config(tmp_path)
+    config = load_config(cfg_path)
+    runner = CliRunner()
+
+    # Directory does not exist yet.
+    res_missing = runner.invoke(
+        app,
+        ["export-dataset", "--config", str(cfg_path), "--output", str(tmp_path / "out_missing")],
+    )
+    assert res_missing.exit_code != 0
+    assert "not found" in res_missing.stderr.lower()
+
+    # Empty directory exists.
+    config.training_samples.directory.mkdir(parents=True)
+    res_empty = runner.invoke(
+        app,
+        ["export-dataset", "--config", str(cfg_path), "--output", str(tmp_path / "out_empty")],
+    )
+    assert res_empty.exit_code != 0
+    assert "no training samples" in res_empty.stderr.lower()
+
+    # Only unreviewed sample exists, --curated-only must fail clearly.
+    store = _make_store(config)
+    _save_sample(store, category=SampleCategory.TRIGGER, detections=[_det("bird")], second=1)
+    res_curated = runner.invoke(
+        app,
+        [
+            "export-dataset",
+            "--config",
+            str(cfg_path),
+            "--output",
+            str(tmp_path / "out_curated"),
+            "--curated-only",
+        ],
+    )
+    assert res_curated.exit_code != 0
+    assert "no curated training samples" in res_curated.stderr.lower()
+
+
+def test_export_dataset_rejects_url_and_bad_destinations(tmp_path: Path) -> None:
+    cfg_path = _write_config(tmp_path)
+    config = load_config(cfg_path)
+    store = _make_store(config)
+    _save_sample(store, category=SampleCategory.TRIGGER, detections=[_det("bird")], second=1)
+    runner = CliRunner()
+
+    # URL output rejected without echoing credentials or URL.
+    secret_url = "https://alice:hunter2@example.com/bucket/dataset.tar.gz"
+    res_url = runner.invoke(
+        app,
+        ["export-dataset", "--config", str(cfg_path), "--output", secret_url],
+    )
+    assert res_url.exit_code != 0
+    assert "local path" in res_url.stderr.lower()
+    assert "hunter2" not in res_url.output
+    assert "example.com" not in res_url.output
+
+    # Existing regular file at directory destination.
+    existing_file = tmp_path / "plain_file"
+    existing_file.write_bytes(b"keep-me")
+    res_file = runner.invoke(
+        app,
+        ["export-dataset", "--config", str(cfg_path), "--output", str(existing_file)],
+    )
+    assert res_file.exit_code != 0
+    assert existing_file.read_bytes() == b"keep-me"
+
+    # Non-empty existing directory must not be clobbered.
+    non_empty_dir = tmp_path / "non_empty"
+    non_empty_dir.mkdir()
+    keep_file = non_empty_dir / "user_file.txt"
+    keep_file.write_text("do-not-delete", encoding="utf-8")
+    res_non_empty = runner.invoke(
+        app,
+        ["export-dataset", "--config", str(cfg_path), "--output", str(non_empty_dir)],
+    )
+    assert res_non_empty.exit_code != 0
+    assert keep_file.read_text(encoding="utf-8") == "do-not-delete"
+
+    # Existing directory at archive destination.
+    dir_as_archive = tmp_path / "folder.tar.gz"
+    dir_as_archive.mkdir()
+    res_dir_arch = runner.invoke(
+        app,
+        ["export-dataset", "--config", str(cfg_path), "--output", str(dir_as_archive)],
+    )
+    assert res_dir_arch.exit_code != 0
+    assert dir_as_archive.is_dir()
+
+    # Symlink output destination rejected cleanly.
+    real_target = tmp_path / "real_target"
+    real_target.mkdir()
+    symlink_dest = tmp_path / "link_out"
+    symlink_dest.symlink_to(real_target)
+    res_symlink = runner.invoke(
+        app,
+        ["export-dataset", "--config", str(cfg_path), "--output", str(symlink_dest)],
+    )
+    assert res_symlink.exit_code != 0
+    assert symlink_dest.is_symlink()
+
+
+def test_dataset_export_imports_zero_torch_or_ultralytics() -> None:
+    script = (
+        "import sys; "
+        "import anti_bird.dataset_export; "
+        "forbidden = [m for m in sys.modules if m.split('.')[0] in {'torch', 'ultralytics'}]; "
+        "assert not forbidden, f'forbidden imports: {forbidden}'"
+    )
+    completed = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True)
+    assert completed.returncode == 0, completed.stderr

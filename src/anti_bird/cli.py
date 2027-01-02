@@ -30,6 +30,13 @@ from anti_bird.adapters.tapo_actuator import (
 )
 from anti_bird.annotate import annotate_frame
 from anti_bird.config import AppConfig, format_validation_error, format_yaml_error, load_config
+from anti_bird.dataset_export import (
+    DEFAULT_SEED,
+    DEFAULT_VAL_RATIO,
+    DatasetExportError,
+    DatasetExportReport,
+    export_dataset,
+)
 from anti_bird.domain import DecisionKind, DeterrencePulse, Frame, PulseSegment
 from anti_bird.model_validator import (
     DEFAULT_BENCHMARK_RUNS,
@@ -822,6 +829,86 @@ def validate_model_command(
     _echo_validation_report(report, app_config)
     if not report.passed:
         raise typer.Exit(code=1)
+
+
+def _echo_export_report(report: DatasetExportReport, app_config: AppConfig) -> None:
+    mode = "archive" if report.archive_mode else "directory"
+    typer.echo(f"Dataset exported: {redact_path_text(str(report.output_path))} ({mode})")
+    typer.echo(
+        f"Total samples: {report.total_samples} "
+        f"(train: {report.train_count}, val: {report.val_count})"
+    )
+    typer.echo(f"Curated samples: {report.curated_count}")
+    typer.echo(f"Hard negatives (false_positive): {report.hard_negative_count}")
+    configured_classes: dict[int, str] = {
+        **app_config.detector.bird_class_ids,
+        **app_config.detector.veto_class_ids,
+    }
+    typer.echo("Class label counts:")
+    for class_id in sorted(configured_classes):
+        label = configured_classes[class_id]
+        role = " [Safety Veto]" if class_id in app_config.detector.veto_class_ids else ""
+        typer.echo(f"  {class_id}: {label}{role} = {report.class_counts.get(class_id, 0)}")
+    if report.missing_veto_classes:
+        typer.echo(
+            "WARNING: Missing Safety Veto class labels in exported dataset (0 labeled instances):",
+            err=True,
+        )
+        for class_id, label in report.missing_veto_classes:
+            typer.echo(f"  - {class_id}: {label}", err=True)
+        typer.echo(
+            "Fine-tuning without these Safety Veto classes can degrade full-frame safety "
+            "protection!",
+            err=True,
+        )
+
+
+@app.command(name="export-dataset")
+def export_dataset_command(
+    config: Path = typer.Option(  # noqa: B008
+        ...,
+        "--config",
+        "-c",
+        help="Path to validated YAML configuration file.",
+    ),
+    output: str = typer.Option(
+        ...,
+        "--output",
+        "-o",
+        help="Destination directory or .tar.gz / .tgz archive path.",
+    ),
+    val_ratio: float = typer.Option(
+        DEFAULT_VAL_RATIO,
+        "--val-ratio",
+        help="Fraction of samples placed in val split (strictly between 0.0 and 1.0).",
+    ),
+    seed: int = typer.Option(
+        DEFAULT_SEED,
+        "--seed",
+        help="Deterministic random seed for train/val splitting.",
+    ),
+    curated_only: bool = typer.Option(
+        False,
+        "--curated-only",
+        help="Export only curated samples (confirmed and false_positive), excluding unreviewed.",
+    ),
+) -> None:
+    """Package harvested Training Samples into an Ultralytics YOLO dataset."""
+    app_config = _load_app_config(config)
+    try:
+        output_path = _parse_local_path(output, "--output")
+        report = export_dataset(
+            app_config,
+            output_path,
+            val_ratio=val_ratio,
+            seed=seed,
+            curated_only=curated_only,
+        )
+    except (DatasetExportError, OSError, ValueError) as exc:
+        typer.echo(f"Error: {redact_path_text(str(exc))}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    _echo_export_report(report, app_config)
 
 
 def main() -> None:
