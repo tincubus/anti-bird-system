@@ -35,6 +35,8 @@ _SECONDS_PER_DAY = 86400.0
 _BYTES_PER_MB = 1024.0 * 1024.0
 _MAX_METADATA_BYTES = 1024 * 1024
 _MAX_LABEL_BYTES = 1024 * 1024
+_MAX_IMAGE_BYTES = 64 * 1024 * 1024
+_READ_CHUNK_BYTES = 65536
 
 
 class InvalidSampleIdError(ValueError):
@@ -445,7 +447,7 @@ def _read_regular_file_bounded(path: Path, max_bytes: int) -> tuple[bytes, float
         chunks: list[bytes] = []
         total = 0
         while True:
-            chunk = os.read(fd, max_bytes + 1 - total)
+            chunk = os.read(fd, min(_READ_CHUNK_BYTES, max_bytes + 1 - total))
             if not chunk:
                 break
             chunks.append(chunk)
@@ -870,6 +872,23 @@ class TrainingSampleStore:
         page = [item[2] for item in entries[checked_offset : checked_offset + checked_limit]]
         return page, total
 
+    def list_all_samples(self) -> list[TrainingSampleRecord]:
+        """Return all Training Samples sorted by sample ID, failing on symlinks or corrupt data."""
+        with self._lock:
+            directory = self._config.directory
+            if not directory.is_dir():
+                return []
+            records: list[TrainingSampleRecord] = []
+            for entry in sorted(directory.iterdir(), key=lambda path: path.name):
+                if entry.name.startswith(".") or entry.suffix != _METADATA_SUFFIX:
+                    continue
+                sample_id = validate_sample_id(entry.stem)
+                _img_path, _label_path, meta_path = self._validate_triplet_paths_locked(sample_id)
+                record, _sample_ts = self._load_record_from_meta_locked(sample_id, meta_path)
+                records.append(record)
+            records.sort(key=lambda rec: rec.sample_id)
+            return records
+
     def get_sample(self, sample_id: str) -> TrainingSampleRecord | None:
         """Return metadata for a validated sample ID, or None if absent."""
         with self._lock:
@@ -886,6 +905,14 @@ class TrainingSampleStore:
             img_path, _label_path, _meta_path = self._validate_triplet_paths_locked(sample_id)
             _check_regular_file_not_symlink(img_path)
             return img_path
+
+    def read_sample_files(self, sample_id: str) -> tuple[bytes, bytes]:
+        """Read a sample's clean JPEG and YOLO label bytes without following symlinks."""
+        with self._lock:
+            img_path, label_path, _meta_path = self._validate_triplet_paths_locked(sample_id)
+            image_bytes, _img_mtime = _read_regular_file_bounded(img_path, _MAX_IMAGE_BYTES)
+            label_bytes, _lbl_mtime = _read_regular_file_bounded(label_path, _MAX_LABEL_BYTES)
+            return image_bytes, label_bytes
 
     def mark_confirmed(self, sample_id: str) -> TrainingSampleRecord:
         """Mark a sample confirmed, restoring YOLO pre-labels when absent or false_positive."""
