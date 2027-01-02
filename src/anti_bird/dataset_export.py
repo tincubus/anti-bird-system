@@ -34,7 +34,9 @@ DEFAULT_VAL_RATIO = 0.2
 DEFAULT_SEED = 42
 _ARCHIVE_SUFFIXES = (".tar.gz", ".tgz")
 _DETERMINISTIC_MTIME = 0
-_LIST_PAGE_SIZE = 200
+_DIR_MODE = 0o755
+_FILE_MODE = 0o644
+_CURATED_STATUSES = (CurationStatus.CONFIRMED, CurationStatus.FALSE_POSITIVE)
 _NON_NEG_INT_PATTERN = re.compile(r"[0-9]+")
 
 
@@ -53,31 +55,26 @@ class DatasetExportReport:
     val_count: int
     curated_count: int
     hard_negative_count: int
+    bird_class_ids: Mapping[int, str]
+    veto_class_ids: Mapping[int, str]
     class_counts: Mapping[int, int]
     missing_veto_classes: tuple[tuple[int, str], ...]
 
 
-class _StaticClock:
+class _UnusedClock:
+    """Placeholder clock for read-only TrainingSampleStore operations."""
+
     def now(self) -> datetime:
-        return datetime.now(tz=UTC)
+        return datetime(1970, 1, 1, tzinfo=UTC)
 
     def monotonic(self) -> float:
         return 0.0
 
 
-def _collect_all_samples(store: TrainingSampleStore) -> list[TrainingSampleRecord]:
-    records_by_id: dict[str, TrainingSampleRecord] = {}
-    offset = 0
-    while True:
-        page, total = store.list_samples(offset=offset, limit=_LIST_PAGE_SIZE)
-        if not page:
-            break
-        for record in page:
-            records_by_id[record.sample_id] = record
-        offset += len(page)
-        if offset >= total:
-            break
-    return [records_by_id[sid] for sid in sorted(records_by_id)]
+def is_archive_path(path: Path) -> bool:
+    """Return True when path uses a supported compressed tar archive suffix."""
+    lower_name = path.name.lower()
+    return any(lower_name.endswith(suffix) for suffix in _ARCHIVE_SUFFIXES)
 
 
 def _split_sample_ids(
@@ -131,8 +128,34 @@ def _count_label_instances(
             raise DatasetExportError(
                 f"Invalid YOLO label bounds for sample {sample_id!r} line {line_no}."
             )
-        if class_id in class_counts:
-            class_counts[class_id] += 1
+        if class_id not in class_counts:
+            raise DatasetExportError(
+                f"Unmapped YOLO class ID {class_id} for sample {sample_id!r} line {line_no}."
+            )
+        class_counts[class_id] += 1
+
+
+def _read_and_validate_sample(
+    store: TrainingSampleStore,
+    record: TrainingSampleRecord,
+    class_counts: dict[int, int],
+) -> tuple[str, bytes, bytes, bool]:
+    try:
+        safe_id = validate_sample_id(record.sample_id)
+        image_bytes, label_bytes = store.read_sample_files(safe_id)
+    except (InvalidSampleIdError, OSError, ValueError) as exc:
+        raise DatasetExportError(
+            f"Failed to read Training Sample {record.sample_id!r}: {redact_path_text(str(exc))}"
+        ) from None
+    is_hard_negative = record.status is CurationStatus.FALSE_POSITIVE
+    if is_hard_negative:
+        if label_bytes != b"":
+            raise DatasetExportError(
+                f"Hard-negative Training Sample {safe_id!r} must have an empty label file."
+            )
+    else:
+        _count_label_instances(label_bytes, safe_id, class_counts)
+    return safe_id, image_bytes, label_bytes, is_hard_negative
 
 
 def _build_data_yaml_bytes(configured_classes: Mapping[int, str]) -> bytes:
@@ -148,33 +171,65 @@ def _build_data_yaml_bytes(configured_classes: Mapping[int, str]) -> bytes:
     return yaml.safe_dump(payload, sort_keys=False, allow_unicode=True).encode("utf-8")
 
 
-def _write_directory_dataset(
-    output_path: Path,
-    train_items: list[tuple[str, bytes, bytes]],
-    val_items: list[tuple[str, bytes, bytes]],
-    data_yaml_bytes: bytes,
-) -> None:
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    staging_dir = Path(tempfile.mkdtemp(dir=output_path.parent, prefix=".tmp_export_"))
+def _ensure_parent_dir(output_path: Path) -> None:
     try:
-        for split_name, items in (("train", train_items), ("val", val_items)):
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise DatasetExportError(
+            f"Unable to create output parent directory for "
+            f"{redact_path_text(str(output_path))}: {redact_path_text(str(exc))}"
+        ) from None
+
+
+def _write_file_with_mode(path: Path, payload: bytes) -> None:
+    path.write_bytes(payload)
+    os.chmod(path, _FILE_MODE)
+
+
+def _write_directory_dataset_streaming(
+    output_path: Path,
+    store: TrainingSampleStore,
+    records_by_id: Mapping[str, TrainingSampleRecord],
+    train_ids: list[str],
+    val_ids: list[str],
+    data_yaml_bytes: bytes,
+    class_counts: dict[int, int],
+) -> int:
+    _ensure_parent_dir(output_path)
+    staging_dir = Path(tempfile.mkdtemp(dir=output_path.parent, prefix=".tmp_export_"))
+    hard_negative_count = 0
+    try:
+        for split_name, split_ids in (("train", train_ids), ("val", val_ids)):
             images_dir = staging_dir / "images" / split_name
             labels_dir = staging_dir / "labels" / split_name
             images_dir.mkdir(parents=True, exist_ok=True)
             labels_dir.mkdir(parents=True, exist_ok=True)
-            for sample_id, image_bytes, label_bytes in items:
-                (images_dir / f"{sample_id}.jpg").write_bytes(image_bytes)
-                (labels_dir / f"{sample_id}.txt").write_bytes(label_bytes)
-        (staging_dir / "data.yaml").write_bytes(data_yaml_bytes)
-        os.replace(staging_dir, output_path)
+            for dir_path in (images_dir.parent, images_dir, labels_dir.parent, labels_dir):
+                os.chmod(dir_path, _DIR_MODE)
+            for sample_id in split_ids:
+                safe_id, image_bytes, label_bytes, is_hn = _read_and_validate_sample(
+                    store,
+                    records_by_id[sample_id],
+                    class_counts,
+                )
+                if is_hn:
+                    hard_negative_count += 1
+                _write_file_with_mode(images_dir / f"{safe_id}.jpg", image_bytes)
+                _write_file_with_mode(labels_dir / f"{safe_id}.txt", label_bytes)
+        _write_file_with_mode(staging_dir / "data.yaml", data_yaml_bytes)
+        os.chmod(staging_dir, _DIR_MODE)
+        if output_path.exists():
+            # Preserve the existing directory inode for Path(".") and bind mounts.
+            for entry in staging_dir.iterdir():
+                os.replace(entry, output_path / entry.name)
+            os.chmod(output_path, _DIR_MODE)
+            staging_dir.rmdir()
+        else:
+            os.replace(staging_dir, output_path)
     except Exception:
         shutil.rmtree(staging_dir, ignore_errors=True)
         raise
-
-
-def _is_archive_path(path: Path) -> bool:
-    lower_name = path.name.lower()
-    return any(lower_name.endswith(suffix) for suffix in _ARCHIVE_SUFFIXES)
+    return hard_negative_count
 
 
 def _make_tar_info(arcname: str, *, is_dir: bool, size: int = 0) -> tarfile.TarInfo:
@@ -186,44 +241,41 @@ def _make_tar_info(arcname: str, *, is_dir: bool, size: int = 0) -> tarfile.TarI
     info.mtime = _DETERMINISTIC_MTIME
     if is_dir:
         info.type = tarfile.DIRTYPE
-        info.mode = 0o755
+        info.mode = _DIR_MODE
         info.size = 0
     else:
         info.type = tarfile.REGTYPE
-        info.mode = 0o644
+        info.mode = _FILE_MODE
         info.size = size
     return info
 
 
-def _write_archive_dataset(
+def _write_archive_dataset_streaming(
     output_path: Path,
-    train_items: list[tuple[str, bytes, bytes]],
-    val_items: list[tuple[str, bytes, bytes]],
+    store: TrainingSampleStore,
+    records_by_id: Mapping[str, TrainingSampleRecord],
+    train_ids: list[str],
+    val_ids: list[str],
     data_yaml_bytes: bytes,
-) -> None:
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    entries: dict[str, bytes | None] = {
-        "data.yaml": data_yaml_bytes,
-        "images": None,
-        "images/train": None,
-        "images/val": None,
-        "labels": None,
-        "labels/train": None,
-        "labels/val": None,
-    }
-    for split_name, items in (("train", train_items), ("val", val_items)):
-        for sample_id, image_bytes, label_bytes in items:
-            entries[f"images/{split_name}/{sample_id}.jpg"] = image_bytes
-            entries[f"labels/{split_name}/{sample_id}.txt"] = label_bytes
-
+    class_counts: dict[int, int],
+) -> int:
+    _ensure_parent_dir(output_path)
+    hard_negative_count = 0
     tmp_path: Path | None = None
     try:
-        with tempfile.NamedTemporaryFile(
-            dir=output_path.parent,
-            prefix=".tmp_export_",
-            suffix=".tar.gz",
-            delete=False,
-        ) as raw_file:
+        with (
+            tempfile.TemporaryDirectory(
+                dir=output_path.parent,
+                prefix=".tmp_labels_",
+            ) as label_stage_str,
+            tempfile.NamedTemporaryFile(
+                dir=output_path.parent,
+                prefix=".tmp_export_",
+                suffix=".tar.gz",
+                delete=False,
+            ) as raw_file,
+        ):
+            label_stage = Path(label_stage_str)
             tmp_path = Path(raw_file.name)
             with (
                 gzip.GzipFile(
@@ -234,21 +286,56 @@ def _write_archive_dataset(
                 ) as gz_file,
                 tarfile.open(fileobj=gz_file, mode="w") as tf,
             ):
-                for arcname in sorted(entries):
-                    payload = entries[arcname]
-                    if payload is None:
-                        tf.addfile(_make_tar_info(arcname, is_dir=True))
-                    else:
-                        tf.addfile(
-                            _make_tar_info(arcname, is_dir=False, size=len(payload)),
-                            io.BytesIO(payload),
+                tf.addfile(
+                    _make_tar_info("data.yaml", is_dir=False, size=len(data_yaml_bytes)),
+                    io.BytesIO(data_yaml_bytes),
+                )
+                tf.addfile(_make_tar_info("images", is_dir=True))
+                for split_name, split_ids in (("train", train_ids), ("val", val_ids)):
+                    tf.addfile(_make_tar_info(f"images/{split_name}", is_dir=True))
+                    ordered_img_ids = sorted(split_ids, key=lambda sid: f"{sid}.jpg")
+                    for sample_id in ordered_img_ids:
+                        safe_id, image_bytes, label_bytes, is_hn = _read_and_validate_sample(
+                            store,
+                            records_by_id[sample_id],
+                            class_counts,
                         )
+                        if is_hn:
+                            hard_negative_count += 1
+                        tf.addfile(
+                            _make_tar_info(
+                                f"images/{split_name}/{safe_id}.jpg",
+                                is_dir=False,
+                                size=len(image_bytes),
+                            ),
+                            io.BytesIO(image_bytes),
+                        )
+                        (label_stage / f"{split_name}_{safe_id}.txt").write_bytes(label_bytes)
+
+                tf.addfile(_make_tar_info("labels", is_dir=True))
+                for split_name, split_ids in (("train", train_ids), ("val", val_ids)):
+                    tf.addfile(_make_tar_info(f"labels/{split_name}", is_dir=True))
+                    ordered_lbl_ids = sorted(split_ids, key=lambda sid: f"{sid}.txt")
+                    for sample_id in ordered_lbl_ids:
+                        label_path = label_stage / f"{split_name}_{sample_id}.txt"
+                        size = label_path.stat().st_size
+                        with label_path.open("rb") as label_handle:
+                            tf.addfile(
+                                _make_tar_info(
+                                    f"labels/{split_name}/{sample_id}.txt",
+                                    is_dir=False,
+                                    size=size,
+                                ),
+                                label_handle,
+                            )
+        os.chmod(tmp_path, _FILE_MODE)
         os.replace(tmp_path, output_path)
         tmp_path = None
     finally:
         if tmp_path is not None:
             with contextlib.suppress(OSError):
                 tmp_path.unlink(missing_ok=True)
+    return hard_negative_count
 
 
 def _validate_parameters(
@@ -257,12 +344,15 @@ def _validate_parameters(
     seed: int,
     curated_only: bool,
 ) -> None:
-    if (
-        isinstance(val_ratio, bool)
-        or not isinstance(val_ratio, (int, float))
-        or not math.isfinite(val_ratio)
-        or not (0.0 < val_ratio < 1.0)
-    ):
+    if isinstance(val_ratio, bool) or not isinstance(val_ratio, (int, float)):
+        raise DatasetExportError(
+            "val_ratio must be a finite number strictly between 0.0 and 1.0."
+        )
+    try:
+        is_finite = math.isfinite(val_ratio)
+    except OverflowError:
+        is_finite = False
+    if not is_finite or not (0.0 < val_ratio < 1.0):
         raise DatasetExportError(
             "val_ratio must be a finite number strictly between 0.0 and 1.0."
         )
@@ -280,19 +370,15 @@ def _validate_and_resolve_output_path(output_path: Path) -> tuple[Path, bool]:
         raise DatasetExportError(
             f"Output path must not be a symlink: {redact_path_text(str(expanded))}"
         )
-    if expanded.name == "" and expanded.parent == expanded:
-        raise DatasetExportError("Output path cannot be the filesystem root.")
     resolved = (
         expanded.resolve()
         if expanded.name in ("", ".", "..")
         else expanded.parent.resolve() / expanded.name
     )
-    archive_mode = _is_archive_path(resolved)
+    if resolved.parent == resolved:
+        raise DatasetExportError("Output path cannot be the filesystem root.")
+    archive_mode = is_archive_path(resolved)
     if os.path.lexists(resolved):
-        if os.path.islink(resolved):
-            raise DatasetExportError(
-                f"Output path must not be a symlink: {redact_path_text(str(resolved))}"
-            )
         if archive_mode:
             if resolved.is_dir():
                 raise DatasetExportError(
@@ -330,19 +416,25 @@ def export_dataset(
         raise DatasetExportError(
             f"Training Sample directory not found: {redact_path_text(str(samples_dir))}"
         )
+    if os.path.islink(samples_dir):
+        raise DatasetExportError(
+            f"Training Sample path must not be a symlink: {redact_path_text(str(samples_dir))}"
+        )
     if not samples_dir.is_dir():
         raise DatasetExportError(
             f"Training Sample path is not a directory: {redact_path_text(str(samples_dir))}"
         )
 
-    store = TrainingSampleStore(config.training_samples, config.detector, _StaticClock())
-    records = _collect_all_samples(store)
+    store = TrainingSampleStore(config.training_samples, config.detector, _UnusedClock())
+    try:
+        records = store.list_all_samples()
+    except (InvalidSampleIdError, OSError, ValueError) as exc:
+        raise DatasetExportError(
+            f"Failed to scan Training Samples: {redact_path_text(str(exc))}"
+        ) from None
+
     if curated_only:
-        records = [
-            rec
-            for rec in records
-            if rec.status in (CurationStatus.CONFIRMED, CurationStatus.FALSE_POSITIVE)
-        ]
+        records = [rec for rec in records if rec.status in _CURATED_STATUSES]
         if not records:
             raise DatasetExportError(
                 "No curated Training Samples found to export "
@@ -363,35 +455,30 @@ def export_dataset(
         **config.detector.veto_class_ids,
     }
     class_counts: dict[int, int] = {class_id: 0 for class_id in sorted(configured_classes)}
-
-    train_items: list[tuple[str, bytes, bytes]] = []
-    val_items: list[tuple[str, bytes, bytes]] = []
-    for target_list, split_ids in ((train_items, train_ids), (val_items, val_ids)):
-        for sample_id in split_ids:
-            try:
-                safe_id = validate_sample_id(sample_id)
-                image_bytes, label_bytes = store.read_sample_files(safe_id)
-            except (InvalidSampleIdError, OSError, ValueError) as exc:
-                raise DatasetExportError(
-                    f"Failed to read Training Sample {sample_id!r}: {redact_path_text(str(exc))}"
-                ) from None
-            _count_label_instances(label_bytes, safe_id, class_counts)
-            target_list.append((safe_id, image_bytes, label_bytes))
-
     data_yaml_bytes = _build_data_yaml_bytes(configured_classes)
-    if archive_mode:
-        _write_archive_dataset(resolved_output, train_items, val_items, data_yaml_bytes)
-    else:
-        _write_directory_dataset(resolved_output, train_items, val_items, data_yaml_bytes)
 
-    curated_count = sum(
-        1
-        for rec in records_by_id.values()
-        if rec.status in (CurationStatus.CONFIRMED, CurationStatus.FALSE_POSITIVE)
-    )
-    hard_negative_count = sum(
-        1 for rec in records_by_id.values() if rec.status is CurationStatus.FALSE_POSITIVE
-    )
+    if archive_mode:
+        hard_negative_count = _write_archive_dataset_streaming(
+            resolved_output,
+            store,
+            records_by_id,
+            train_ids,
+            val_ids,
+            data_yaml_bytes,
+            class_counts,
+        )
+    else:
+        hard_negative_count = _write_directory_dataset_streaming(
+            resolved_output,
+            store,
+            records_by_id,
+            train_ids,
+            val_ids,
+            data_yaml_bytes,
+            class_counts,
+        )
+
+    curated_count = sum(1 for rec in records_by_id.values() if rec.status in _CURATED_STATUSES)
     missing_veto_classes = tuple(
         (class_id, config.detector.veto_class_ids[class_id])
         for class_id in sorted(config.detector.veto_class_ids)
@@ -401,10 +488,12 @@ def export_dataset(
         output_path=resolved_output,
         archive_mode=archive_mode,
         total_samples=len(records_by_id),
-        train_count=len(train_items),
-        val_count=len(val_items),
+        train_count=len(train_ids),
+        val_count=len(val_ids),
         curated_count=curated_count,
         hard_negative_count=hard_negative_count,
+        bird_class_ids=MappingProxyType(dict(config.detector.bird_class_ids)),
+        veto_class_ids=MappingProxyType(dict(config.detector.veto_class_ids)),
         class_counts=MappingProxyType(class_counts),
         missing_veto_classes=missing_veto_classes,
     )

@@ -872,6 +872,22 @@ class TrainingSampleStore:
         page = [item[2] for item in entries[checked_offset : checked_offset + checked_limit]]
         return page, total
 
+    def list_all_samples(self) -> list[TrainingSampleRecord]:
+        """Return all Training Samples sorted by sample ID, failing on symlinks or corrupt data."""
+        with self._lock:
+            directory = self._config.directory
+            if not directory.is_dir():
+                return []
+            records: list[TrainingSampleRecord] = []
+            for entry in sorted(directory.iterdir(), key=lambda path: path.name):
+                if entry.name.startswith(".") or entry.suffix != _METADATA_SUFFIX:
+                    continue
+                sample_id = validate_sample_id(entry.stem)
+                _img_path, _label_path, meta_path = self._validate_triplet_paths_locked(sample_id)
+                record, _sample_ts = self._load_record_from_meta_locked(sample_id, meta_path)
+                records.append(record)
+            return records
+
     def get_sample(self, sample_id: str) -> TrainingSampleRecord | None:
         """Return metadata for a validated sample ID, or None if absent."""
         with self._lock:

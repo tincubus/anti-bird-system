@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import stat
 import subprocess
 import sys
 import tarfile
@@ -166,6 +167,7 @@ def test_export_dataset_directory_layout_and_data_yaml(tmp_path: Path) -> None:
     )
 
     assert result.exit_code == 0, result.output
+    assert stat.S_IMODE(out_dir.stat().st_mode) == 0o755
     data_yaml_path = out_dir / "data.yaml"
     assert data_yaml_path.is_file()
     descriptor = yaml.safe_load(data_yaml_path.read_text(encoding="utf-8"))
@@ -223,15 +225,22 @@ def test_export_dataset_archive_layout_and_determinism(tmp_path: Path, suffix: s
     assert res_b.exit_code == 0, res_b.output
     assert "(archive)" in res_a.stdout
     assert archive_a.read_bytes() == archive_b.read_bytes()
+    assert stat.S_IMODE(archive_a.stat().st_mode) == 0o644
 
     with tarfile.open(archive_a, "r:gz") as tf:
         members = tf.getmembers()
         names = [m.name for m in members]
         assert names == sorted(names)
-        for name in names:
-            assert not name.startswith("/")
-            assert ".." not in name.split("/")
-            assert "\\" not in name
+        for member in members:
+            assert not member.name.startswith("/")
+            assert ".." not in member.name.split("/")
+            assert "\\" not in member.name
+            assert member.uid == 0
+            assert member.gid == 0
+            assert member.uname == ""
+            assert member.gname == ""
+            assert member.mtime == 0
+            assert member.mode == (0o755 if member.isdir() else 0o644)
         assert "data.yaml" in names
         data_member = tf.extractfile("data.yaml")
         assert data_member is not None
@@ -690,3 +699,203 @@ def test_dataset_export_imports_zero_torch_or_ultralytics() -> None:
     )
     completed = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True)
     assert completed.returncode == 0, completed.stderr
+
+
+def test_export_dataset_rejects_tampered_hard_negative_label(tmp_path: Path) -> None:
+    cfg_path = _write_config(tmp_path)
+    config = load_config(cfg_path)
+    store = _make_store(config)
+    sample = _save_sample(
+        store,
+        category=SampleCategory.TRIGGER,
+        detections=[_det("bird")],
+        second=1,
+    )
+    store.mark_false_positive(sample.sample_id)
+
+    label_path = config.training_samples.directory / sample.label_filename
+    label_path.write_text("0 0.500000 0.500000 0.500000 0.500000\n", encoding="utf-8")
+
+    out_dir = tmp_path / "tampered_out"
+    with pytest.raises(DatasetExportError, match="empty label file"):
+        export_dataset(config, out_dir)
+    assert not out_dir.exists()
+    assert not list(tmp_path.glob(".tmp_export_*"))
+
+
+def test_export_dataset_rejects_unmapped_class_id(tmp_path: Path) -> None:
+    cfg_path = _write_config(tmp_path)
+    config = load_config(cfg_path)
+    store = _make_store(config)
+    sample = _save_sample(
+        store,
+        category=SampleCategory.TRIGGER,
+        detections=[_det("bird")],
+        second=1,
+    )
+
+    label_path = config.training_samples.directory / sample.label_filename
+    label_path.write_text("999 0.500000 0.500000 0.500000 0.500000\n", encoding="utf-8")
+
+    out_dir = tmp_path / "unmapped_out"
+    with pytest.raises(DatasetExportError, match="Unmapped YOLO class ID 999"):
+        export_dataset(config, out_dir)
+    assert not out_dir.exists()
+    assert not list(tmp_path.glob(".tmp_export_*"))
+
+
+@pytest.mark.parametrize("member_kind", ["image", "label", "metadata"])
+def test_export_dataset_rejects_symlink_inside_sample_store(
+    tmp_path: Path, member_kind: str
+) -> None:
+    cfg_path = _write_config(tmp_path)
+    config = load_config(cfg_path)
+    store = _make_store(config)
+    _save_sample(store, category=SampleCategory.TRIGGER, detections=[_det("bird")], second=1)
+    victim = _save_sample(
+        store,
+        category=SampleCategory.SAFETY_VETO,
+        detections=[_det("person")],
+        second=2,
+    )
+
+    filename = {
+        "image": victim.image_filename,
+        "label": victim.label_filename,
+        "metadata": victim.metadata_filename,
+    }[member_kind]
+    victim_path = config.training_samples.directory / filename
+    external = tmp_path / f"external_{filename}"
+    external.write_bytes(victim_path.read_bytes())
+    victim_path.unlink()
+    victim_path.symlink_to(external)
+
+    out_dir = tmp_path / "symlink_store_out"
+    with pytest.raises(DatasetExportError, match="Failed to scan Training Samples"):
+        export_dataset(config, out_dir)
+    assert not out_dir.exists()
+
+
+def test_export_dataset_rejects_corrupt_metadata_and_cleans_dir_staging(tmp_path: Path) -> None:
+    cfg_path = _write_config(tmp_path)
+    config = load_config(cfg_path)
+    store = _make_store(config)
+    s1 = _save_sample(store, category=SampleCategory.TRIGGER, detections=[_det("bird")], second=1)
+
+    # Corrupt metadata fails closed.
+    meta_path = config.training_samples.directory / s1.metadata_filename
+    original_meta = meta_path.read_text(encoding="utf-8")
+    meta_path.write_text("{not-json", encoding="utf-8")
+    out_dir = tmp_path / "dir_fail_out"
+    with pytest.raises(DatasetExportError, match="Failed to scan Training Samples"):
+        export_dataset(config, out_dir)
+    assert not out_dir.exists()
+    assert not list(tmp_path.glob(".tmp_export_*"))
+
+    # Restore metadata and corrupt label so directory staging cleans up mid-export.
+    meta_path.write_text(original_meta, encoding="utf-8")
+    (config.training_samples.directory / s1.label_filename).write_text("bad\n", encoding="utf-8")
+    with pytest.raises(DatasetExportError, match="Malformed YOLO label"):
+        export_dataset(config, out_dir)
+    assert not out_dir.exists()
+    assert not list(tmp_path.glob(".tmp_export_*"))
+
+
+def test_export_dataset_dot_dir_and_edge_output_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg_path = _write_config(tmp_path)
+    config = load_config(cfg_path)
+    store = _make_store(config)
+    _save_sample(store, category=SampleCategory.TRIGGER, detections=[_det("bird")], second=1)
+
+    # Path(".") into an empty working directory succeeds with mode 0o755.
+    empty_cwd = tmp_path / "empty_cwd"
+    empty_cwd.mkdir()
+    monkeypatch.chdir(empty_cwd)
+    report = export_dataset(config, Path("."))
+    assert report.output_path == empty_cwd.resolve()
+    assert (empty_cwd / "data.yaml").is_file()
+    assert stat.S_IMODE(empty_cwd.stat().st_mode) == 0o755
+
+    # Path(".") into non-empty working directory fails clearly (not "filesystem root").
+    with pytest.raises(DatasetExportError, match="empty"):
+        export_dataset(config, Path("."))
+
+    # Trailing slash on archive path rejected in CLI.
+    runner = CliRunner()
+    res_slash = runner.invoke(
+        app,
+        [
+            "export-dataset",
+            "--config",
+            str(cfg_path),
+            "--output",
+            f"{tmp_path}/slash.tar.gz/",
+        ],
+    )
+    assert res_slash.exit_code != 0
+    assert "path separator" in res_slash.stderr.lower()
+    assert not (tmp_path / "slash.tar.gz").exists()
+
+    # Slashless URL with credentials rejected without leaking secret.
+    res_slashless = runner.invoke(
+        app,
+        [
+            "export-dataset",
+            "--config",
+            str(cfg_path),
+            "--output",
+            "http:alice:hunter2@example.com/export.tar.gz",
+        ],
+    )
+    assert res_slashless.exit_code != 0
+    assert "local path" in res_slashless.stderr.lower()
+    assert "hunter2" not in res_slashless.output
+    assert "example.com" not in res_slashless.output
+
+    # Overflow val_ratio raises DatasetExportError cleanly.
+    with pytest.raises(DatasetExportError, match="val_ratio"):
+        export_dataset(config, tmp_path / "overflow_out", val_ratio=10**400)
+
+    # Output parent path being a regular file raises DatasetExportError cleanly.
+    file_parent = tmp_path / "parent_is_file"
+    file_parent.write_bytes(b"block")
+    with pytest.raises(DatasetExportError, match="parent directory"):
+        export_dataset(config, file_parent / "dataset.tar.gz")
+
+
+def test_export_dataset_archive_preserves_hard_negative_empty_txt_and_sample_id_sort(
+    tmp_path: Path,
+) -> None:
+    cfg_path = _write_config(tmp_path)
+    config = load_config(cfg_path)
+    store = _make_store(config)
+    s1 = _save_sample(store, category=SampleCategory.TRIGGER, detections=[_det("bird")], second=1)
+    s2 = _save_sample(
+        store,
+        category=SampleCategory.UNCERTAIN,
+        detections=[_det("bird", confidence=0.3)],
+        second=2,
+    )
+    store.mark_false_positive(s2.sample_id)
+
+    archive_path = tmp_path / "hn_archive.tar.gz"
+    report = export_dataset(config, archive_path, val_ratio=0.5, seed=42)
+    assert report.hard_negative_count == 1
+    assert report.total_samples == 2
+    assert report.curated_count == 1
+
+    with tarfile.open(archive_path, "r:gz") as tf:
+        names = [m.name for m in tf.getmembers()]
+        assert names == sorted(names)
+        hn_entries = [n for n in names if n.endswith(f"/{s2.sample_id}.txt")]
+        assert len(hn_entries) == 1
+        extracted = tf.extractfile(hn_entries[0])
+        assert extracted is not None
+        assert extracted.read() == b""
+        bird_entries = [n for n in names if n.endswith(f"/{s1.sample_id}.txt")]
+        assert len(bird_entries) == 1
+        bird_file = tf.extractfile(bird_entries[0])
+        assert bird_file is not None
+        assert bird_file.read().decode("utf-8").startswith("14 ")

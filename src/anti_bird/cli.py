@@ -36,6 +36,7 @@ from anti_bird.dataset_export import (
     DatasetExportError,
     DatasetExportReport,
     export_dataset,
+    is_archive_path,
 )
 from anti_bird.domain import DecisionKind, DeterrencePulse, Frame, PulseSegment
 from anti_bird.model_validator import (
@@ -661,7 +662,7 @@ def _format_class_map(class_map: Mapping[int, str]) -> str:
     return ", ".join(f"{class_id}: {label}" for class_id, label in sorted(class_map.items()))
 
 
-_URL_PREFIX_RE = re.compile(r"(?i)\A[a-z][a-z0-9+.-]+://?")
+_URL_PREFIX_RE = re.compile(r"(?i)\A[a-z][a-z0-9+.-]+:(?://?|[^\s]*@)")
 
 
 def _format_class_role(role: ClassRole, *, is_gated: bool) -> str:
@@ -765,7 +766,7 @@ def _echo_validation_report(report: ModelValidationReport, app_config: AppConfig
 
 def _parse_local_path(raw: str, flag_name: str) -> Path:
     if _URL_PREFIX_RE.match(raw.strip()):
-        raise ModelValidationError(f"{flag_name} must be a local path, not a URL.")
+        raise ValueError(f"{flag_name} must be a local path, not a URL.")
     return Path(raw)
 
 
@@ -831,7 +832,7 @@ def validate_model_command(
         raise typer.Exit(code=1)
 
 
-def _echo_export_report(report: DatasetExportReport, app_config: AppConfig) -> None:
+def _echo_export_report(report: DatasetExportReport) -> None:
     mode = "archive" if report.archive_mode else "directory"
     typer.echo(f"Dataset exported: {redact_path_text(str(report.output_path))} ({mode})")
     typer.echo(
@@ -841,13 +842,13 @@ def _echo_export_report(report: DatasetExportReport, app_config: AppConfig) -> N
     typer.echo(f"Curated samples: {report.curated_count}")
     typer.echo(f"Hard negatives (false_positive): {report.hard_negative_count}")
     configured_classes: dict[int, str] = {
-        **app_config.detector.bird_class_ids,
-        **app_config.detector.veto_class_ids,
+        **report.bird_class_ids,
+        **report.veto_class_ids,
     }
     typer.echo("Class label counts:")
     for class_id in sorted(configured_classes):
         label = configured_classes[class_id]
-        role = " [Safety Veto]" if class_id in app_config.detector.veto_class_ids else ""
+        role = " [Safety Veto]" if class_id in report.veto_class_ids else ""
         typer.echo(f"  {class_id}: {label}{role} = {report.class_counts.get(class_id, 0)}")
     if report.missing_veto_classes:
         typer.echo(
@@ -897,6 +898,8 @@ def export_dataset_command(
     app_config = _load_app_config(config)
     try:
         output_path = _parse_local_path(output, "--output")
+        if output.strip().endswith(("/", "\\")) and is_archive_path(output_path):
+            raise DatasetExportError("Archive output path must not end with a path separator.")
         report = export_dataset(
             app_config,
             output_path,
@@ -908,7 +911,7 @@ def export_dataset_command(
         typer.echo(f"Error: {redact_path_text(str(exc))}", err=True)
         raise typer.Exit(code=1) from exc
 
-    _echo_export_report(report, app_config)
+    _echo_export_report(report)
 
 
 def main() -> None:
