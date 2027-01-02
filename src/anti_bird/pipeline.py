@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import contextlib
 import random
+import threading
 from collections.abc import Sequence
 from dataclasses import dataclass
 
 from anti_bird.config import AppConfig
-from anti_bird.domain import DecisionKind, Detection, Frame, PolicyDecision
+from anti_bird.domain import DecisionKind, Detection, Frame, PolicyDecision, Polygon
 from anti_bird.motion import ProtectedZoneMotionGate
 from anti_bird.observability import (
     EventKind,
@@ -52,11 +53,20 @@ class DetectionPipeline:
         self._clock = clock
         self._event_sink = event_sink
         self._snapshot_store = snapshot_store
+        self._state_lock = threading.RLock()
         self._motion_gate = ProtectedZoneMotionGate(
             config=config.motion_gate,
             zone=config.protected_zone.to_polygon(),
         )
         self._policy = TriggerPolicy(config=config, clock=clock, rng=rng)
+
+    def update_protected_zone(self, new_zone: Polygon) -> None:
+        """Atomically swap the active Protected Zone across motion gate, policy, and snapshots."""
+        with self._state_lock:
+            self._motion_gate.update_zone(new_zone)
+            self._policy.update_zone(new_zone)
+            if self._snapshot_store is not None:
+                self._snapshot_store.update_zone(new_zone)
 
     def _save_snapshot(
         self,
@@ -134,12 +144,20 @@ class DetectionPipeline:
                 raise
             for frame in self._frame_source.frames():
                 frames_processed += 1
-                if not self._motion_gate.should_run_detector(frame):
+                with self._state_lock:
+                    should_run = self._motion_gate.should_run_detector(frame)
+                if not should_run:
                     kind = DecisionKind.SKIPPED_NO_MOTION
                     decision_counts[kind] = decision_counts.get(kind, 0) + 1
                     continue
                 detections = self._detector.detect(frame)
-                decision = self._policy.evaluate(detections)
+                frame_size = (
+                    (int(frame.image.shape[1]), int(frame.image.shape[0]))
+                    if frame.image.ndim >= 2
+                    else None
+                )
+                with self._state_lock:
+                    decision = self._policy.evaluate(detections, frame_size=frame_size)
                 decision_counts[decision.kind] = decision_counts.get(decision.kind, 0) + 1
                 self._emit_decision(frame, decision)
                 if decision.kind is DecisionKind.TRIGGERED and decision.pulse is not None:

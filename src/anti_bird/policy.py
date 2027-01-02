@@ -12,6 +12,7 @@ from anti_bird.domain import (
     Detection,
     DeterrencePulse,
     PolicyDecision,
+    Polygon,
     PulseSegment,
 )
 from anti_bird.ports import Clock
@@ -44,8 +45,27 @@ class TriggerPolicy:
         self._activation_timestamps: deque[float] = deque()
         self._last_activation_monotonic: float | None = None
 
-    def evaluate(self, detections: Sequence[Detection]) -> PolicyDecision:
+    def update_zone(self, zone: Polygon) -> None:
+        """Swap the Protected Zone and clear Confirmed Presence while keeping rate limits."""
+        self._zone = zone
+        self._presence_timestamps.clear()
+
+    def evaluate(
+        self,
+        detections: Sequence[Detection],
+        frame_size: tuple[int, int] | None = None,
+    ) -> PolicyDecision:
         """Evaluate a frame's detections and optionally emit a bounded Deterrence Pulse."""
+        if self._zone.normalized:
+            if frame_size is None:
+                raise ValueError(
+                    "frame_size=(width, height) is required when Protected Zone is normalized."
+                )
+            width, height = frame_size
+            active_zone = self._zone.to_pixel_polygon(width, height)
+        else:
+            active_zone = self._zone
+
         now = self._clock.now()
         mono = self._clock.monotonic()
         self._prune_expired(mono)
@@ -54,7 +74,7 @@ class TriggerPolicy:
             detection
             for detection in detections
             if detection.label in self._bird_labels
-            and self._zone.contains_box_center(detection.box)
+            and active_zone.contains_box_center(detection.box)
         )
 
         if not self._config.active_window.contains(now):

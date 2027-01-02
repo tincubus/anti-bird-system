@@ -1063,3 +1063,110 @@ def test_load_config_accepts_and_normalizes_ipv6_hosts(
 
     assert config.camera.host == expected
     assert config.actuator.tapo_host == expected
+
+
+@pytest.mark.parametrize("coord", ["x", "y"])
+@pytest.mark.parametrize("bad_bool", [True, False])
+def test_load_config_rejects_boolean_polygon_coordinates(
+    tmp_path: Path, coord: str, bad_bool: bool
+) -> None:
+    raw = _valid_raw_config()
+    raw["protected_zone"]["vertices"][0][coord] = bad_bool
+    config_file = _write_yaml(tmp_path / "bool_vertex.yaml", raw)
+
+    with pytest.raises(ValidationError) as exc_info:
+        load_config(config_file)
+
+    assert f"protected_zone.vertices.0.{coord}" in format_validation_error(exc_info.value)
+
+
+def test_load_config_accepts_normalized_protected_zone(tmp_path: Path) -> None:
+    raw = _valid_raw_config()
+    raw["protected_zone"] = {
+        "normalized": True,
+        "vertices": [
+            {"x": 0.0, "y": 0.0},
+            {"x": 1.0, "y": 0.0},
+            {"x": 1.0, "y": 1.0},
+            {"x": 0.0, "y": 1.0},
+        ],
+    }
+    config = load_config(_write_yaml(tmp_path / "norm.yaml", raw))
+
+    assert config.protected_zone.normalized is True
+    assert config.protected_zone.to_polygon().normalized is True
+
+
+@pytest.mark.parametrize(
+    "zone_override",
+    [
+        {
+            "normalized": "true",
+            "vertices": [{"x": 0.0, "y": 0.0}, {"x": 1.0, "y": 0.0}, {"x": 0.5, "y": 1.0}],
+        },
+        {
+            "normalized": 1,
+            "vertices": [{"x": 0.0, "y": 0.0}, {"x": 1.0, "y": 0.0}, {"x": 0.5, "y": 1.0}],
+        },
+        {
+            "normalized": True,
+            "vertices": [{"x": -0.01, "y": 0.0}, {"x": 0.5, "y": 0.0}, {"x": 0.5, "y": 0.5}],
+        },
+        {
+            "normalized": True,
+            "vertices": [{"x": 0.0, "y": 0.0}, {"x": 1.01, "y": 0.0}, {"x": 0.5, "y": 0.5}],
+        },
+        {
+            "normalized": True,
+            "vertices": [{"x": 0.1, "y": 0.1}, {"x": 0.5, "y": 0.5}, {"x": 0.9, "y": 0.9}],
+        },
+        {
+            "normalized": True,
+            "vertices": [{"x": 0.0, "y": 0.0}, {"x": 1e-5, "y": 0.0}, {"x": 0.0, "y": 2e-4}],
+        },
+    ],
+)
+def test_load_config_rejects_invalid_normalized_protected_zone(
+    tmp_path: Path, zone_override: dict[str, Any]
+) -> None:
+    raw = _valid_raw_config()
+    raw["protected_zone"] = zone_override
+    config_file = _write_yaml(tmp_path / "bad_norm.yaml", raw)
+
+    with pytest.raises(ValidationError):
+        load_config(config_file)
+
+
+def test_load_config_resolves_zone_override_path_and_preserves_leaf_symlink(
+    tmp_path: Path,
+) -> None:
+    default_cfg = load_config(_write_yaml(tmp_path / "default.yaml", _valid_raw_config()))
+    assert default_cfg.zone_override_path == (tmp_path / "zone_override.yaml").resolve()
+
+    raw = _valid_raw_config()
+    broken_link = tmp_path / "custom_override_link.yaml"
+    broken_link.symlink_to(tmp_path / "nonexistent_target.yaml")
+    raw["zone_override_path"] = "custom_override_link.yaml"
+
+    # Loading with apply_override=False should keep the leaf symlink path intact.
+    cfg = load_config(
+        _write_yaml(tmp_path / "custom.yaml", raw),
+        apply_override=False,
+    )
+    assert cfg.zone_override_path == broken_link
+    assert cfg.zone_override_path.is_symlink()
+
+
+@pytest.mark.parametrize("bad_path", ["", "   ", True, 123, None])
+def test_load_config_rejects_invalid_zone_override_path(
+    tmp_path: Path, bad_path: object
+) -> None:
+    raw = _valid_raw_config()
+    raw["zone_override_path"] = bad_path
+    config_file = _write_yaml(tmp_path / "bad_override_path.yaml", raw)
+
+    with pytest.raises(ValidationError) as exc_info:
+        load_config(config_file)
+
+    assert "zone_override_path" in format_validation_error(exc_info.value)
+

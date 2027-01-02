@@ -1,6 +1,10 @@
 import random
+import threading
+from collections.abc import Iterator
 from datetime import datetime, timedelta
+from pathlib import Path
 
+import cv2
 import numpy as np
 import pytest
 
@@ -15,8 +19,18 @@ from anti_bird.config import (
     ProtectedZoneConfig,
     PulseConfig,
     SafetyVetoConfig,
+    SnapshotConfig,
 )
-from anti_bird.domain import BoundingBox, DecisionKind, Detection, DeterrencePulse
+from anti_bird.domain import (
+    BoundingBox,
+    DecisionKind,
+    Detection,
+    DeterrencePulse,
+    Frame,
+    Point,
+    Polygon,
+)
+from anti_bird.observability import SnapshotStore
 from anti_bird.pipeline import DetectionPipeline
 from anti_bird.policy import TriggerPolicy
 from tests.fakes import FakeFrameSource, ScriptedDetector, VirtualClock
@@ -1455,3 +1469,198 @@ def test_motion_gate_rejects_invalid_image_shapes_cleanly(
 
     assert source.closed is True
     assert actuator.shutdown_calls == 1
+
+
+def test_hot_reload_rebuilds_motion_gate_clears_presence_preserves_cooldown_and_cap(
+    tmp_path: Path,
+) -> None:
+    base = datetime(2026, 12, 29, 10, 0, 0)
+    zone_a = ((0.0, 0.0), (49.0, 0.0), (49.0, 49.0), (0.0, 49.0))
+    zone_b = Polygon(
+        vertices=(
+            Point(x=0.5, y=0.5),
+            Point(x=1.0, y=0.5),
+            Point(x=1.0, y=1.0),
+            Point(x=0.5, y=1.0),
+        ),
+        normalized=True,
+    )
+    zone_c = Polygon(
+        vertices=(
+            Point(x=0.4, y=0.4),
+            Point(x=1.0, y=0.4),
+            Point(x=1.0, y=1.0),
+            Point(x=0.4, y=1.0),
+        ),
+        normalized=True,
+    )
+
+    bird_a = _detection_at(25.0, 25.0)
+    bird_b = _detection_at(75.0, 75.0)
+
+    blank = np.zeros((100, 100, 3), dtype=np.uint8)
+    motion_old_a = blank.copy()
+    motion_old_a[5:40, 5:40, :] = 255
+    motion_old_a_2 = blank.copy()
+    motion_old_a_2[10:45, 10:45, :] = 128
+    motion_new_b = motion_old_a_2.copy()
+    motion_new_b[60:95, 60:95, :] = 255
+    motion_new_b_toggle = motion_new_b.copy()
+    motion_new_b_toggle[60:95, 60:95, :] = 0
+    motion_new_b_again = motion_new_b.copy()
+    motion_new_b_again[60:95, 60:95, :] = 200
+    motion_new_b_3 = motion_new_b.copy()
+    motion_new_b_3[60:95, 60:95, :] = 50
+    motion_new_b_4 = motion_new_b.copy()
+    motion_new_b_4[60:95, 60:95, :] = 250
+    motion_new_b_5 = motion_new_b.copy()
+    motion_new_b_5[60:95, 60:95, :] = 10
+    motion_new_b_6 = motion_new_b.copy()
+    motion_new_b_6[60:95, 60:95, :] = 240
+
+    frames_spec = [
+        (0.0, blank),  # 0: baseline, bird_a -> UNCONFIRMED_PRESENCE (1/2)
+        (1.0, motion_old_a),  # 1: after reload->B (first frame rebuilds baseline) -> bird_b (1/2!)
+        (2.0, motion_old_a_2),  # 2: motion only in old A -> SKIPPED_NO_MOTION
+        (3.0, motion_new_b),  # 3: motion in B -> bird_b (2/2) -> TRIGGER #1
+        (10.0, motion_new_b_toggle),  # 4: after reload->C -> bird_b (1/2)
+        (11.0, motion_new_b_again),  # 5: bird_b (2/2) -> COOLDOWN_ACTIVE (preserved!)
+        (100.0, motion_new_b_3),  # 6: past cooldown -> bird_b (1/2)
+        (101.0, motion_new_b_4),  # 7: bird_b (2/2) -> TRIGGER #2 (hits cap=2)
+        (200.0, motion_new_b_5),  # 8: after reload->B -> bird_b (1/2)
+        (201.0, motion_new_b_6),  # 9: bird_b (2/2) -> HOURLY_CAP_REACHED (preserved!)
+    ]
+    clock = VirtualClock(start_wall=base, start_monotonic=0.0)
+    detector = ScriptedDetector(
+        {
+            0: (bird_a,),
+            1: (bird_b,),
+            3: (bird_b,),
+            4: (bird_b,),
+            5: (bird_b,),
+            6: (bird_b,),
+            7: (bird_b,),
+            8: (bird_b,),
+            9: (bird_b,),
+        }
+    )
+    snap_dir = tmp_path / "snaps"
+    snapshot_store = SnapshotStore(
+        config=SnapshotConfig(enabled=True, directory=snap_dir),
+        zone=_make_config(vertices=zone_a).protected_zone.to_polygon(),
+        clock=clock,
+    )
+
+    pipeline_holder: list[DetectionPipeline] = []
+
+    class _ReloadingSource:
+        def frames(self) -> Iterator[Frame]:
+            for seq, (mono, img) in enumerate(frames_spec):
+                if seq == 1:
+                    pipeline_holder[0].update_protected_zone(zone_b)
+                elif seq == 4:
+                    pipeline_holder[0].update_protected_zone(zone_c)
+                elif seq == 8:
+                    pipeline_holder[0].update_protected_zone(zone_b)
+                clock.set(base + timedelta(seconds=mono), mono)
+                yield Frame(image=img, timestamp=clock.now(), monotonic_time=mono, sequence=seq)
+
+        def close(self) -> None:
+            pass
+
+    pipeline = DetectionPipeline(
+        config=_make_config(
+            vertices=zone_a,
+            min_detections=2,
+            window_seconds=10.0,
+            cooldown_seconds=60.0,
+            max_activations_per_hour=2,
+            motion_gate=MotionGateConfig(enabled=True, heartbeat_seconds=100.0, blur_kernel_size=1),
+        ),
+        frame_source=_ReloadingSource(),
+        detector=detector,
+        actuator=DryRunActuator(),
+        clock=clock,
+        rng=random.Random(7),
+        snapshot_store=snapshot_store,
+    )
+    pipeline_holder.append(pipeline)
+
+    summary = pipeline.run()
+
+    assert summary.pulses_fired == 2
+    assert summary.decision_counts == {
+        DecisionKind.UNCONFIRMED_PRESENCE: 5,
+        DecisionKind.SKIPPED_NO_MOTION: 1,
+        DecisionKind.TRIGGERED: 2,
+        DecisionKind.COOLDOWN_ACTIVE: 1,
+        DecisionKind.HOURLY_CAP_REACHED: 1,
+    }
+    assert detector.called_sequences == [0, 1, 3, 4, 5, 6, 7, 8, 9]
+
+    saved_snaps = sorted(snap_dir.glob("*.jpg"))
+    assert len(saved_snaps) == 2
+    first_snap = cv2.imread(str(saved_snaps[0]))
+    assert first_snap is not None
+    # Trigger #1 snapshot must have normalized Zone B drawn (top edge y=50, x=75), not old Zone A.
+    assert np.any(first_snap[50, 75] != 0)
+    assert np.array_equal(first_snap[0, 25], np.array([0, 0, 0], dtype=np.uint8))
+
+
+def test_hot_reload_does_not_hold_state_lock_across_detector() -> None:
+    base = datetime(2026, 12, 29, 10, 0, 0)
+    clock = VirtualClock(start_wall=base, start_monotonic=0.0)
+    source = FakeFrameSource(clock, [(base, 0.0)], images=[np.zeros((100, 100, 3), dtype=np.uint8)])
+    in_detect = threading.Event()
+    reload_done = threading.Event()
+    reload_error: list[BaseException] = []
+    pipeline_holder: list[DetectionPipeline] = []
+
+    new_zone = Polygon(
+        vertices=(
+            Point(x=0.5, y=0.5),
+            Point(x=1.0, y=0.5),
+            Point(x=1.0, y=1.0),
+            Point(x=0.5, y=1.0),
+        ),
+        normalized=True,
+    )
+
+    class _BlockingDetector:
+        def detect(self, _frame: Frame) -> tuple[Detection, ...]:
+            in_detect.set()
+            assert reload_done.wait(timeout=2.0), "update_protected_zone blocked on detector!"
+            return (_detection_at(75.0, 75.0),)
+
+    def _reloader() -> None:
+        assert in_detect.wait(timeout=2.0)
+        try:
+            pipeline_holder[0].update_protected_zone(new_zone)
+        except BaseException as exc:  # pragma: no cover - captured for assertion
+            reload_error.append(exc)
+        finally:
+            reload_done.set()
+
+    pipeline = DetectionPipeline(
+        config=_make_config(
+            vertices=((0.0, 0.0), (20.0, 0.0), (20.0, 20.0), (0.0, 20.0)),
+            min_detections=1,
+            motion_gate=MotionGateConfig(enabled=True),
+        ),
+        frame_source=source,
+        detector=_BlockingDetector(),
+        actuator=DryRunActuator(),
+        clock=clock,
+    )
+    pipeline_holder.append(pipeline)
+
+    worker = threading.Thread(target=_reloader)
+    worker.start()
+    summary = pipeline.run()
+    worker.join(timeout=2.0)
+
+    assert not worker.is_alive()
+    assert not reload_error
+    # Frame 0's detection in (75, 75) was evaluated against the newly reloaded zone!
+    assert summary.pulses_fired == 1
+

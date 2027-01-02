@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ipaddress
 import math
+import os
 import re
 from datetime import datetime, time
 from pathlib import Path
@@ -14,6 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 from anti_bird.domain import Point, Polygon
 
 _HH_MM_PATTERN = re.compile(r"[0-9]{2}:[0-9]{2}")
+_MIN_NORMALIZED_ZONE_AREA = 1e-9
 
 
 class _StrictModel(BaseModel):
@@ -26,6 +28,11 @@ class PointConfig(_StrictModel):
     x: float = Field(allow_inf_nan=False)
     y: float = Field(allow_inf_nan=False)
 
+    @field_validator("x", "y", mode="before")
+    @classmethod
+    def _reject_bool_coordinates(cls, value: object) -> object:
+        return _reject_bool_numeric(value)
+
     def to_point(self) -> Point:
         return Point(x=self.x, y=self.y)
 
@@ -34,9 +41,31 @@ class ProtectedZoneConfig(_StrictModel):
     """Protected Zone polygon configuration."""
 
     vertices: tuple[PointConfig, ...] = Field(min_length=3)
+    normalized: bool = False
+
+    @field_validator("normalized", mode="before")
+    @classmethod
+    def _validate_normalized_flag(cls, value: object) -> bool:
+        if not isinstance(value, bool):
+            raise ValueError("normalized must be a boolean.")
+        return value
+
+    @model_validator(mode="after")
+    def _validate_normalized_zone(self) -> ProtectedZoneConfig:
+        if not self.normalized:
+            return self
+        for vertex in self.vertices:
+            if not (0.0 <= vertex.x <= 1.0 and 0.0 <= vertex.y <= 1.0):
+                raise ValueError("Normalized Protected Zone coordinates must be in [0, 1].")
+        if self.to_polygon().area() <= _MIN_NORMALIZED_ZONE_AREA:
+            raise ValueError("Protected Zone polygon must have non-degenerate area (> 1e-9).")
+        return self
 
     def to_polygon(self) -> Polygon:
-        return Polygon(vertices=tuple(vertex.to_point() for vertex in self.vertices))
+        return Polygon(
+            vertices=tuple(vertex.to_point() for vertex in self.vertices),
+            normalized=self.normalized,
+        )
 
 
 class ConfirmedPresenceConfig(_StrictModel):
@@ -162,6 +191,13 @@ def _validate_non_blank_path(value: object, field_name: str) -> Path:
 def _resolve_config_path(raw: Path, base_dir: Path) -> Path:
     expanded = raw.expanduser()
     return expanded.resolve() if expanded.is_absolute() else (base_dir / expanded).resolve()
+
+
+def _resolve_override_path(raw: Path, base_dir: Path) -> Path:
+    expanded = raw.expanduser()
+    joined = expanded if expanded.is_absolute() else base_dir / expanded
+    # Preserve a trailing symlink so broken or directory-targeted symlinks are caught on load.
+    return Path(os.path.abspath(joined))
 
 
 class DetectorConfig(_StrictModel):
@@ -465,6 +501,12 @@ class AppConfig(_StrictModel):
     motion_gate: MotionGateConfig = Field(default_factory=MotionGateConfig)
     actuator: ActuatorConfig = Field(default_factory=ActuatorConfig)
     observability: ObservabilityConfig = Field(default_factory=ObservabilityConfig)
+    zone_override_path: Path = Field(default_factory=lambda: Path("zone_override.yaml"))
+
+    @field_validator("zone_override_path", mode="before")
+    @classmethod
+    def _validate_zone_override_path(cls, value: object) -> Path:
+        return _validate_non_blank_path(value, "zone_override_path")
 
     @model_validator(mode="after")
     def _sync_and_validate_detector_labels(self) -> AppConfig:
@@ -520,8 +562,7 @@ def format_yaml_error(exc: yaml.YAMLError) -> str:
     return "Invalid YAML syntax."
 
 
-def load_config(path: Path) -> AppConfig:
-    """Load and validate non-secret YAML configuration from disk."""
+def _load_base_config(path: Path) -> AppConfig:
     raw_text = path.read_text(encoding="utf-8")
     try:
         parsed = yaml.safe_load(raw_text)
@@ -546,4 +587,32 @@ def load_config(path: Path) -> AppConfig:
             ),
         }
     )
+    updates["zone_override_path"] = _resolve_override_path(config.zone_override_path, base_dir)
     return config.model_copy(update=updates)
+
+
+def load_config_with_base(path: Path) -> tuple[AppConfig, AppConfig, bool]:
+    """Load base configuration and layer any existing Zone Override on top.
+
+    Returns `(effective_config, base_config, override_active)`.
+    """
+    from anti_bird.zone_override import ZoneOverrideStore
+
+    base_config = _load_base_config(path)
+    store = ZoneOverrideStore(
+        override_path=base_config.zone_override_path,
+        base_zone=base_config.protected_zone,
+    )
+    override_zone = store.load()
+    if override_zone is None:
+        return base_config, base_config, False
+    effective = base_config.model_copy(update={"protected_zone": override_zone})
+    return effective, base_config, True
+
+
+def load_config(path: Path, *, apply_override: bool = True) -> AppConfig:
+    """Load and validate non-secret YAML configuration from disk."""
+    if not apply_override:
+        return _load_base_config(path)
+    effective, _base, _active = load_config_with_base(path)
+    return effective

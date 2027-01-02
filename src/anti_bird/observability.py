@@ -218,6 +218,11 @@ class SnapshotStore:
         self._lock = threading.Lock()
         self._sequence = 0
 
+    def update_zone(self, zone: Polygon) -> None:
+        """Thread-safely swap the Protected Zone polygon rendered on future snapshots."""
+        with self._lock:
+            self._zone = zone
+
     def _prune_locked(
         self,
         *,
@@ -279,7 +284,9 @@ class SnapshotStore:
         if not self._config.enabled:
             return None
 
-        annotated = annotate_frame(frame.image, self._zone, detections)
+        with self._lock:
+            zone = self._zone
+        annotated = annotate_frame(frame.image, zone, detections)
         try:
             ok, encoded = cv2.imencode(
                 ".jpg",

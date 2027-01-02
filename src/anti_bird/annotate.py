@@ -90,11 +90,12 @@ def annotate_frame(
     """Return a BGR copy overlaid with the Protected Zone polygon and optional detections."""
     canvas = _to_bgr_copy(image)
     height, width = canvas.shape[:2]
+    pixel_zone = zone.to_pixel_polygon(width, height)
 
     pts = np.array(
         [
             [_clamp_int(vertex.x, 0, width - 1), _clamp_int(vertex.y, 0, height - 1)]
-            for vertex in zone.vertices
+            for vertex in pixel_zone.vertices
         ],
         dtype=np.int32,
     ).reshape((-1, 1, 2))
