@@ -44,18 +44,15 @@ ClassRole = Literal["bird", "veto"]
 
 
 def redact_path_text(text: str) -> str:
-    """Redact credentialed URLs, including single-slash forms collapsed by pathlib.Path."""
+    """Redact URLs (credentials, query/matrix params, fragments), including Path-collapsed forms."""
 
-    def _expand_and_redact(match: re.Match[str]) -> str:
+    def _redact_collapsed(match: re.Match[str]) -> str:
         original = match.group(0)
         if not any(ch in original for ch in "@?;#"):
             return original
-        scheme_end = match.end(1) - match.start(0)
-        expanded = f"{original[:scheme_end]}://{original[scheme_end + 2:]}"
-        redacted = redact_urls_in_text(expanded)
-        return redacted if redacted != expanded else original
+        return f"{match.group(1)}://<redacted>"
 
-    return redact_urls_in_text(_COLLAPSED_SCHEME_URL_RE.sub(_expand_and_redact, text))
+    return redact_urls_in_text(_COLLAPSED_SCHEME_URL_RE.sub(_redact_collapsed, text))
 
 
 class ModelValidationError(ValueError):

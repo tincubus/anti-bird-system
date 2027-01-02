@@ -758,9 +758,7 @@ def _echo_validation_report(report: ModelValidationReport, app_config: AppConfig
 
 def _parse_local_path(raw: str, flag_name: str) -> Path:
     if _URL_PREFIX_RE.match(raw.strip()):
-        raise ModelValidationError(
-            f"{flag_name} must be a local path, not a URL: {redact_path_text(raw)}"
-        )
+        raise ModelValidationError(f"{flag_name} must be a local path, not a URL.")
     return Path(raw)
 
 
@@ -788,7 +786,10 @@ def validate_model_command(
     min_veto_recall: float = typer.Option(
         DEFAULT_MIN_VETO_RECALL,
         "--min-veto-recall",
-        help="Minimum required recall [0.0, 1.0] for each Safety Veto class present in --val-dir.",
+        help=(
+            "Minimum required recall [0.0, 1.0] for each gated Safety Veto class "
+            "present in --val-dir."
+        ),
     ),
     warmup: int = typer.Option(
         DEFAULT_WARMUP_RUNS,

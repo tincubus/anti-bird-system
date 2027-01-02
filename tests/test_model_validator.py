@@ -332,11 +332,14 @@ def test_validate_model_rejects_non_finite_output_and_out_of_bounds_classes(
     # collapses "//" to "/" (including query, matrix, fragment, and "/" in userinfo).
     for raw_url, secret in [
         ("rtsp://myuser:super-secret@192.168.1.5/model.onnx", "super-secret"),
+        ("rtsp://user:sec'ret@10.0.0.1/m.onnx", "ret"),
         ("https://example.com/m.onnx?token=secret123", "secret123"),
         ("https://example.com/m.onnx?api_key=secret456&x=1", "secret456"),
         ("https://example.com/m.onnx;sessionid=secret789", "secret789"),
         ("https://example.com/m.onnx#secretfrag", "secretfrag"),
-        ("s3://bucket/key?X-Amz-Signature=sig&token=tok999", "tok999"),
+        ("s3://bucket/key?X-Amz-Signature=REAL_SIG&token=tok999", "REAL_SIG"),
+        ("https://example.com/m.onnx?X-Amz-Credential=mycred&X-Amz-Security-Token=mysec", "mycred"),
+        ("https://example.com/m.onnx?client_secret=mycs", "mycs"),
         ("rtsp://user:pa/ss@10.0.0.1/m.onnx", "pa/ss"),
         ("file:///tmp/user:filesecret@host/m.onnx", "filesecret"),
     ]:
@@ -923,6 +926,7 @@ def test_cli_validate_model_redacts_urls_and_handles_zero_gated_or_zero_gt_state
     for url_arg in [
         "rtsp://camuser:top-secret@192.168.1.9/model.onnx",
         "rtsp:/camuser:top-secret@192.168.1.9/model.onnx",
+        "rtsp:/camuser:pa ss@192.168.1.9/model.onnx",
         "https://example.com/model.onnx",
         "https:/example.com/model.onnx?token=top-secret",
     ]:
@@ -934,6 +938,7 @@ def test_cli_validate_model_redacts_urls_and_handles_zero_gated_or_zero_gt_state
         assert "must be a local path, not a URL" in bad_model.output
         assert "top-secret" not in bad_model.output
         assert "camuser" not in bad_model.output
+        assert "ss@" not in bad_model.output
 
     bad_val = CliRunner().invoke(
         app,
@@ -951,7 +956,6 @@ def test_cli_validate_model_redacts_urls_and_handles_zero_gated_or_zero_gt_state
     assert "must be a local path, not a URL" in bad_val.output
     assert "top-secret" not in bad_val.output
     assert "camuser" not in bad_val.output
-    assert "rtsp://***:***@" in bad_val.output
 
     # safety_veto.enabled: false with overlapping veto_labels still gates fail-safely.
     disabled_overlap_cfg = tmp_path / "disabled_overlap.yaml"
