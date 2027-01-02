@@ -599,3 +599,106 @@ def test_curation_apis_reject_symlinks_escaping_store_directory(tmp_path: Path) 
     assert store.list_samples() == ([], 0)
 
 
+def test_mark_confirmed_after_false_positive_restores_yolo_labels(tmp_path: Path) -> None:
+    target = tmp_path / "samples"
+    clock = VirtualClock(_START_WALL, start_monotonic=0.0)
+    store = TrainingSampleStore(
+        config=TrainingSampleConfig(enabled=True, directory=target),
+        detector_config=_detector_config(),
+        clock=clock,
+    )
+    det = Detection(label="bird", confidence=0.8, box=BoundingBox(20.0, 10.0, 60.0, 50.0))
+    frame = _make_frame(clock, image=_patterned_bgr(200, 100))
+    sample = store.save_sample(frame, SampleCategory.TRIGGER, [det])
+    assert sample is not None
+    original_label = (target / sample.label_filename).read_text(encoding="utf-8")
+    assert original_label.strip() == "14 0.200000 0.300000 0.200000 0.400000"
+
+    fp = store.mark_false_positive(sample.sample_id)
+    assert fp.status is CurationStatus.FALSE_POSITIVE
+    assert (target / sample.label_filename).read_text(encoding="utf-8") == ""
+
+    reconfirmed = store.mark_confirmed(sample.sample_id)
+    assert reconfirmed.status is CurationStatus.CONFIRMED
+    assert (target / sample.label_filename).read_text(encoding="utf-8") == original_label
+
+
+def test_mark_false_positive_cleans_up_rollback_temp_file_on_double_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    target = tmp_path / "samples"
+    clock = VirtualClock(_START_WALL, start_monotonic=0.0)
+    store = TrainingSampleStore(
+        config=TrainingSampleConfig(enabled=True, directory=target),
+        detector_config=_detector_config(),
+        clock=clock,
+    )
+    det = Detection(label="bird", confidence=0.8, box=BoundingBox(20.0, 10.0, 60.0, 50.0))
+    sample = store.save_sample(_make_frame(clock), SampleCategory.TRIGGER, [det])
+    assert sample is not None
+
+    real_replace = Path.replace
+    calls = 0
+
+    def _fail_meta_and_rollback(self: Path, dest: Path | str) -> Path:
+        nonlocal calls
+        calls += 1
+        if str(dest).endswith(".json") or calls >= 3:
+            raise OSError("replace failed")
+        return real_replace(self, dest)
+
+    monkeypatch.setattr(Path, "replace", _fail_meta_and_rollback)
+    with pytest.raises(OSError, match="replace failed"):
+        store.mark_false_positive(sample.sample_id)
+    monkeypatch.setattr(Path, "replace", real_replace)
+
+    assert not any(p.name.endswith(".part") for p in target.iterdir())
+
+
+def test_list_and_read_reject_partial_symlink_uppercase_json_fifo_oversized_and_redact_id(
+    tmp_path: Path,
+) -> None:
+    import os
+
+    target = tmp_path / "samples"
+    target.mkdir()
+    outside = tmp_path / "secret.txt"
+    outside.write_text("secret", encoding="utf-8")
+    clock = VirtualClock(_START_WALL)
+    store = TrainingSampleStore(
+        config=TrainingSampleConfig(enabled=True, directory=target),
+        detector_config=_detector_config(),
+        clock=clock,
+    )
+    det = Detection(label="bird", confidence=0.8, box=BoundingBox(20.0, 10.0, 60.0, 50.0))
+    valid = store.save_sample(_make_frame(clock), SampleCategory.TRIGGER, [det])
+    assert valid is not None
+
+    # Replace only .jpg sibling with a symlink -> list_samples must skip it.
+    (target / valid.image_filename).unlink()
+    (target / valid.image_filename).symlink_to(outside)
+    assert store.list_samples() == ([], 0)
+    with pytest.raises(InvalidSampleIdError):
+        store.get_sample(valid.sample_id)
+
+    # Uppercase .JSON is ignored rather than enumerated and silently skipped.
+    (target / "UPPER.JSON").write_text("{}", encoding="utf-8")
+    assert store.list_samples() == ([], 0)
+
+    # FIFO metadata file is rejected immediately without blocking.
+    os.mkfifo(target / "fifosample.json")
+    with pytest.raises(InvalidSampleIdError):
+        store.get_sample("fifosample")
+
+    # Oversized metadata (> 1 MiB) is rejected.
+    (target / "hugesample.json").write_bytes(b" " * (1024 * 1024 + 16))
+    with pytest.raises(ValueError, match="maximum allowed size"):
+        store.get_sample("hugesample")
+
+    # Raw caller input is never echoed in InvalidSampleIdError.
+    with pytest.raises(InvalidSampleIdError) as exc_info:
+        store.get_sample("../secret-token-value")
+    assert "secret-token-value" not in str(exc_info.value)
+
+

@@ -781,3 +781,38 @@ def test_cli_snapshot_handles_directory_output_and_missing_env_file(
     assert dir_result.exit_code == 1
     assert "unable to write" in dir_result.output.lower()
     assert "snap-sec" not in dir_result.output
+
+
+def test_cli_run_reports_training_sample_status_and_wires_store(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("RTSP_USERNAME", "u")
+    monkeypatch.setenv("RTSP_PASSWORD", "run-sec")
+    sample_dir = tmp_path / "live_samples"
+    config_file = _write_config(
+        tmp_path,
+        f"camera:\n  host: 192.168.1.25\ntraining_samples:\n  enabled: true\n"
+        f"  directory: {sample_dir.name}\n",
+    )
+
+    class _EmptySource:
+        def frames(self) -> Any:
+            return iter(())
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(
+        "anti_bird.cli._build_rtsp_source",
+        lambda *_args, **_kwargs: _EmptySource(),
+    )
+    result = CliRunner().invoke(app, ["run", "--config", str(config_file), "--dry-run"])
+
+    assert result.exit_code == 0, result.output
+    assert f"Training samples: enabled ({sample_dir.resolve()})" in result.output
+    assert "run-sec" not in result.output
+
+    disabled_cfg = _write_config(tmp_path, "camera:\n  host: 192.168.1.25\n")
+    off_result = CliRunner().invoke(app, ["run", "--config", str(disabled_cfg), "--dry-run"])
+    assert off_result.exit_code == 0, off_result.output
+    assert "Training samples: disabled" in off_result.output

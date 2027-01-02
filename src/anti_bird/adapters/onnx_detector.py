@@ -225,9 +225,10 @@ class OnnxYoloDetector:
         ] = {}
         max_w = float(meta.orig_width)
         max_h = float(meta.orig_height)
+        min_confidence_f32 = np.float32(min_confidence)
         for class_id, label in sorted(self._class_labels.items()):
             scores = predictions[:, 4 + class_id]
-            candidate_indices = np.flatnonzero(scores >= min_confidence)
+            candidate_indices = np.flatnonzero(scores >= min_confidence_f32)
             if candidate_indices.size == 0:
                 continue
 
@@ -292,10 +293,8 @@ class OnnxYoloDetector:
                 "0.0 <= uncertain_min_confidence < confidence_threshold."
             )
         all_detections = self._run_detection(frame, float(uncertain_min_confidence))
-        primary = tuple(
-            det for det in all_detections if det.confidence >= self._confidence_threshold
-        )
-        uncertain = tuple(
-            det for det in all_detections if det.confidence < self._confidence_threshold
-        )
+        # Match _run_detection's float32 threshold comparison so primary == detect(frame).
+        primary_threshold = float(np.float32(self._confidence_threshold))
+        primary = tuple(det for det in all_detections if det.confidence >= primary_threshold)
+        uncertain = tuple(det for det in all_detections if det.confidence < primary_threshold)
         return primary, uncertain

@@ -892,3 +892,34 @@ def test_onnx_detector_detect_with_uncertain_rejects_invalid_floor(
     with pytest.raises(ValueError, match="uncertain_min_confidence"):
         detector.detect_with_uncertain(frame, uncertain_min_confidence=bad_floor)
 
+
+@pytest.mark.parametrize("threshold", [0.35, 0.7, 0.9])
+def test_onnx_detector_detect_with_uncertain_matches_detect_on_float32_boundaries(
+    tmp_path: Path,
+    threshold: float,
+) -> None:
+    raw_out = np.zeros((1, 6, 1), dtype=np.float32)
+    raw_out[0, :, 0] = [32.0, 32.0, 20.0, 20.0, threshold, 0.0]
+    model_path = write_constant_yolo_model(
+        tmp_path / f"boundary_{threshold}.onnx",
+        raw_out,
+        input_size=64,
+    )
+    detector = OnnxYoloDetector(
+        DetectorConfig(
+            model_path=model_path,
+            input_size=64,
+            confidence_threshold=threshold,
+            bird_class_ids={0: "bird"},
+            veto_class_ids={1: "person"},
+        )
+    )
+    frame = _make_frame(np.zeros((64, 64, 3), dtype=np.uint8))
+
+    baseline_primary = detector.detect(frame)
+    primary, uncertain = detector.detect_with_uncertain(frame, uncertain_min_confidence=0.1)
+
+    assert len(baseline_primary) == 1
+    assert primary == baseline_primary
+    assert uncertain == ()
+

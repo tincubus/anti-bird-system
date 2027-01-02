@@ -161,6 +161,13 @@ class DetectionPipeline:
         ):
             return
         errors: list[str] = []
+
+        def _harvest(
+            category: SampleCategory,
+            detections: Sequence[Detection],
+        ) -> str | None:
+            return self._save_training_sample(frame, category, detections, decision.timestamp)
+
         if decision.kind is DecisionKind.TRIGGERED:
             event_kind = EventKind.TRIGGER
             snapshot_path, snapshot_error = self._save_snapshot(
@@ -168,12 +175,7 @@ class DetectionPipeline:
             )
             if snapshot_error is not None:
                 errors.append(snapshot_error)
-            sample_error = self._save_training_sample(
-                frame,
-                SampleCategory.TRIGGER,
-                decision.bird_detections,
-                decision.timestamp,
-            )
+            sample_error = _harvest(SampleCategory.TRIGGER, decision.bird_detections)
             if sample_error is not None:
                 errors.append(sample_error)
         elif decision.kind is DecisionKind.SAFETY_VETO:
@@ -184,34 +186,19 @@ class DetectionPipeline:
             )
             if snapshot_error is not None:
                 errors.append(snapshot_error)
-            sample_error = self._save_training_sample(
-                frame,
-                SampleCategory.SAFETY_VETO,
-                combined,
-                decision.timestamp,
-            )
+            sample_error = _harvest(SampleCategory.SAFETY_VETO, combined)
             if sample_error is not None:
                 errors.append(sample_error)
         elif decision.kind is DecisionKind.HOURLY_CAP_REACHED:
             event_kind = EventKind.HOURLY_CAP_SUPPRESSED
             snapshot_path = None
             if uncertain_detections:
-                sample_error = self._save_training_sample(
-                    frame,
-                    SampleCategory.UNCERTAIN,
-                    uncertain_detections,
-                    decision.timestamp,
-                )
+                sample_error = _harvest(SampleCategory.UNCERTAIN, uncertain_detections)
                 if sample_error is not None:
                     errors.append(sample_error)
         else:
             if uncertain_detections:
-                sample_error = self._save_training_sample(
-                    frame,
-                    SampleCategory.UNCERTAIN,
-                    uncertain_detections,
-                    decision.timestamp,
-                )
+                sample_error = _harvest(SampleCategory.UNCERTAIN, uncertain_detections)
                 if sample_error is not None:
                     self._emit_training_sample_error(decision.timestamp, sample_error)
             return

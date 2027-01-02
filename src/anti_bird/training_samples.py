@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import json
 import math
 import os
@@ -32,6 +33,8 @@ _METADATA_SUFFIX = ".json"
 _TRIPLET_SUFFIXES = (_IMAGE_SUFFIX, _LABEL_SUFFIX, _METADATA_SUFFIX)
 _SECONDS_PER_DAY = 86400.0
 _BYTES_PER_MB = 1024.0 * 1024.0
+_MAX_METADATA_BYTES = 1024 * 1024
+_MAX_LABEL_BYTES = 1024 * 1024
 
 
 class InvalidSampleIdError(ValueError):
@@ -91,19 +94,20 @@ class TrainingSampleRecord:
         }
 
 
+@dataclass(frozen=True)
+class _PruningEntry:
+    sample_id: str
+    sample_ts: float
+    status: CurationStatus
+    total_bytes: int
+
+
 def validate_sample_id(sample_id: object) -> str:
     """Validate that a sample ID is safe and cannot traverse outside the store directory."""
     if not isinstance(sample_id, str):
         raise InvalidSampleIdError("Sample ID must be a string.")
-    if (
-        sample_id in ("", ".", "..")
-        or ".." in sample_id
-        or "/" in sample_id
-        or "\\" in sample_id
-        or "\x00" in sample_id
-        or not _SAMPLE_ID_PATTERN.fullmatch(sample_id)
-    ):
-        raise InvalidSampleIdError(f"Invalid Training Sample ID: {sample_id!r}")
+    if ".." in sample_id or not _SAMPLE_ID_PATTERN.fullmatch(sample_id):
+        raise InvalidSampleIdError("Invalid Training Sample ID.")
     return sample_id
 
 
@@ -126,6 +130,10 @@ def _is_non_bool_int(value: object) -> TypeGuard[int]:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
+def _is_finite_number(value: object) -> TypeGuard[int | float]:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
 def _build_label_to_class_id(detector_config: DetectorConfig) -> dict[str, int]:
     combined = {**detector_config.bird_class_ids, **detector_config.veto_class_ids}
     mapping: dict[str, int] = {}
@@ -134,14 +142,36 @@ def _build_label_to_class_id(detector_config: DetectorConfig) -> dict[str, int]:
     return mapping
 
 
+def _format_yolo_line(
+    class_id: int,
+    raw_x1: float,
+    raw_y1: float,
+    raw_x2: float,
+    raw_y2: float,
+    image_width: int,
+    image_height: int,
+) -> str | None:
+    max_w = float(image_width)
+    max_h = float(image_height)
+    x1 = max(0.0, min(max_w, raw_x1))
+    y1 = max(0.0, min(max_h, raw_y1))
+    x2 = max(0.0, min(max_w, raw_x2))
+    y2 = max(0.0, min(max_h, raw_y2))
+    if x2 <= x1 or y2 <= y1:
+        return None
+    cx = max(0.0, min(1.0, ((x1 + x2) / 2.0) / max_w))
+    cy = max(0.0, min(1.0, ((y1 + y2) / 2.0) / max_h))
+    width = max(0.0, min(1.0, (x2 - x1) / max_w))
+    height = max(0.0, min(1.0, (y2 - y1) / max_h))
+    return f"{class_id} {cx:.6f} {cy:.6f} {width:.6f} {height:.6f}"
+
+
 def _format_detection_and_label(
     detections: Sequence[Detection],
     label_to_class_id: dict[str, int],
     image_width: int,
     image_height: int,
 ) -> tuple[tuple[dict[str, object], ...], str]:
-    max_w = float(image_width)
-    max_h = float(image_height)
     serialized: list[dict[str, object]] = []
     yolo_lines: list[str] = []
 
@@ -163,22 +193,53 @@ def _format_detection_and_label(
                 },
             }
         )
-        x1 = max(0.0, min(max_w, box.x1))
-        y1 = max(0.0, min(max_h, box.y1))
-        x2 = max(0.0, min(max_w, box.x2))
-        y2 = max(0.0, min(max_h, box.y2))
-        if x2 <= x1 or y2 <= y1:
-            continue
-        cx = max(0.0, min(1.0, ((x1 + x2) / 2.0) / max_w))
-        cy = max(0.0, min(1.0, ((y1 + y2) / 2.0) / max_h))
-        width = max(0.0, min(1.0, (x2 - x1) / max_w))
-        height = max(0.0, min(1.0, (y2 - y1) / max_h))
-        if not all(math.isfinite(val) for val in (cx, cy, width, height)):
-            raise ValueError("Normalized YOLO coordinates must be finite numbers.")
-        yolo_lines.append(f"{class_id} {cx:.6f} {cy:.6f} {width:.6f} {height:.6f}")
+        line = _format_yolo_line(
+            class_id,
+            box.x1,
+            box.y1,
+            box.x2,
+            box.y2,
+            image_width,
+            image_height,
+        )
+        if line is not None:
+            yolo_lines.append(line)
 
     label_text = ("\n".join(yolo_lines) + "\n") if yolo_lines else ""
     return tuple(serialized), label_text
+
+
+def _render_labels_from_record(record: TrainingSampleRecord) -> bytes:
+    """Regenerate YOLO label bytes from serialized detection metadata."""
+    yolo_lines: list[str] = []
+    for item in record.detections:
+        class_id = item.get("class_id")
+        box = item.get("box")
+        if not _is_non_bool_int(class_id) or class_id < 0 or not isinstance(box, dict):
+            raise ValueError("Training Sample detection metadata is invalid for label restore.")
+        raw_x1, raw_y1, raw_x2, raw_y2 = box.get("x1"), box.get("y1"), box.get("x2"), box.get("y2")
+        if not (
+            _is_finite_number(raw_x1)
+            and _is_finite_number(raw_y1)
+            and _is_finite_number(raw_x2)
+            and _is_finite_number(raw_y2)
+        ):
+            raise ValueError("Training Sample bounding box metadata is invalid for label restore.")
+        x1, y1, x2, y2 = float(raw_x1), float(raw_y1), float(raw_x2), float(raw_y2)
+        if x2 < x1 or y2 < y1:
+            raise ValueError("Training Sample bounding box metadata is inverted.")
+        line = _format_yolo_line(
+            class_id,
+            x1,
+            y1,
+            x2,
+            y2,
+            record.image_width,
+            record.image_height,
+        )
+        if line is not None:
+            yolo_lines.append(line)
+    return (("\n".join(yolo_lines) + "\n") if yolo_lines else "").encode("utf-8")
 
 
 def _serialize_metadata(record: TrainingSampleRecord) -> bytes:
@@ -225,11 +286,7 @@ def _parse_metadata_record(
         raise ValueError("Training Sample model_input_size must be a positive integer or null.")
 
     raw_conf = payload.get("confidence_threshold")
-    if raw_conf is not None and (
-        isinstance(raw_conf, bool)
-        or not isinstance(raw_conf, (int, float))
-        or not math.isfinite(raw_conf)
-    ):
+    if raw_conf is not None and not _is_finite_number(raw_conf):
         raise ValueError("Training Sample confidence_threshold must be a finite number or null.")
 
     raw_detections = payload.get("detections")
@@ -243,10 +300,10 @@ def _parse_metadata_record(
         timestamp=timestamp,
         category=category,
         status=status,
-        image_width=int(width),
-        image_height=int(height),
+        image_width=width,
+        image_height=height,
         model_path=raw_model_path,
-        model_input_size=int(raw_input_size) if raw_input_size is not None else None,
+        model_input_size=raw_input_size,
         confidence_threshold=float(raw_conf) if raw_conf is not None else None,
         detections=tuple(dict(item) for item in raw_detections),
         image_filename=f"{expected_id}{_IMAGE_SUFFIX}",
@@ -294,11 +351,45 @@ def _remove_files_quietly(paths: Sequence[Path]) -> None:
             path.unlink(missing_ok=True)
 
 
-def _check_regular_file_not_symlink(path: Path, sample_id: str) -> os.stat_result:
+def _check_regular_file_not_symlink(path: Path) -> os.stat_result:
     info = path.lstat()
     if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
-        raise InvalidSampleIdError(f"Sample file must be a regular non-symlink file: {sample_id}")
+        raise InvalidSampleIdError("Sample file must be a regular non-symlink file.")
     return info
+
+
+def _read_regular_file_bounded(path: Path, max_bytes: int) -> tuple[bytes, float]:
+    """Open path once without following symlinks or blocking on FIFOs, reading at most max_bytes."""
+    flags = os.O_RDONLY
+    for flag_name in ("O_NOFOLLOW", "O_NONBLOCK", "O_CLOEXEC"):
+        flags |= getattr(os, flag_name, 0)
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        raise
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.EISDIR):
+            raise InvalidSampleIdError("Sample file must be a regular non-symlink file.") from None
+        raise
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise InvalidSampleIdError("Sample file must be a regular non-symlink file.")
+        if info.st_size > max_bytes:
+            raise ValueError("Training Sample file exceeds maximum allowed size.")
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, max_bytes + 1 - total)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValueError("Training Sample file exceeds maximum allowed size.")
+        return b"".join(chunks), info.st_mtime
+    finally:
+        os.close(fd)
 
 
 def _validate_pagination_arg(value: int, name: str) -> int:
@@ -351,10 +442,10 @@ class TrainingSampleStore:
         root = self._config.directory.resolve()
         candidate = root / f"{validated}{suffix}"
         if candidate.is_symlink():
-            raise InvalidSampleIdError(f"Sample path must not be a symlink: {validated}")
+            raise InvalidSampleIdError("Sample path must not be a symlink.")
         resolved = candidate.resolve()
-        if resolved.parent != root or not resolved.is_relative_to(root):
-            raise InvalidSampleIdError(f"Sample path escapes store directory: {validated}")
+        if resolved.parent != root:
+            raise InvalidSampleIdError("Sample path escapes store directory.")
         return resolved
 
     def _resolve_triplet_paths(self, sample_id: str) -> tuple[Path, Path, Path]:
@@ -408,45 +499,41 @@ class TrainingSampleStore:
     def _iter_sample_ids_locked(self, directory: Path) -> list[str]:
         sample_ids: list[str] = []
         for entry in directory.iterdir():
-            if entry.name.startswith(".") or entry.suffix.lower() != _METADATA_SUFFIX:
+            if entry.name.startswith(".") or entry.suffix != _METADATA_SUFFIX:
                 continue
             sample_id = entry.stem
             try:
                 validate_sample_id(sample_id)
-                _check_regular_file_not_symlink(entry, sample_id)
+                _check_regular_file_not_symlink(entry)
             except (InvalidSampleIdError, FileNotFoundError):
                 continue
             sample_ids.append(sample_id)
         return sample_ids
 
-    def _load_record_locked(
+    def _load_record_from_meta_locked(
         self,
         sample_id: str,
-    ) -> tuple[TrainingSampleRecord, float, Path]:
-        meta_path = self._resolve_sample_path(sample_id, _METADATA_SUFFIX)
+        meta_path: Path,
+    ) -> tuple[TrainingSampleRecord, float]:
+        raw_bytes, _mtime = _read_regular_file_bounded(meta_path, _MAX_METADATA_BYTES)
         try:
-            _check_regular_file_not_symlink(meta_path, sample_id)
-        except FileNotFoundError:
-            raise
-        raw_text = meta_path.read_text(encoding="utf-8")
-        try:
-            payload = json.loads(raw_text)
-        except json.JSONDecodeError as exc:
-            raise ValueError(f"Corrupt Training Sample metadata: {sample_id}") from exc
-        record, sample_ts = _parse_metadata_record(payload, sample_id)
-        return record, sample_ts, meta_path
+            payload = json.loads(raw_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ValueError("Corrupt Training Sample metadata.") from exc
+        return _parse_metadata_record(payload, sample_id)
 
     def _read_pruning_entry_locked(
         self,
         directory: Path,
         sample_id: str,
-    ) -> tuple[str, float, CurationStatus, int] | None:
+    ) -> _PruningEntry | None:
         total_size = 0
         meta_mtime: float | None = None
+        meta_path = directory / f"{sample_id}{_METADATA_SUFFIX}"
         for suffix in _TRIPLET_SUFFIXES:
             path = directory / f"{sample_id}{suffix}"
             try:
-                info = _check_regular_file_not_symlink(path, sample_id)
+                info = _check_regular_file_not_symlink(path)
             except FileNotFoundError:
                 continue
             except InvalidSampleIdError:
@@ -457,16 +544,26 @@ class TrainingSampleStore:
         if meta_mtime is None:
             return None
         try:
-            record, sample_ts, _meta_path = self._load_record_locked(sample_id)
-            return sample_id, sample_ts, record.status, total_size
+            record, sample_ts = self._load_record_from_meta_locked(sample_id, meta_path)
+            return _PruningEntry(
+                sample_id=sample_id,
+                sample_ts=sample_ts,
+                status=record.status,
+                total_bytes=total_size,
+            )
         except (OSError, ValueError):
-            return sample_id, meta_mtime, CurationStatus.UNREVIEWED, total_size
+            return _PruningEntry(
+                sample_id=sample_id,
+                sample_ts=meta_mtime,
+                status=CurationStatus.UNREVIEWED,
+                total_bytes=total_size,
+            )
 
-    def _delete_triplet_files_locked(self, directory: Path, sample_id: str) -> bool:
-        paths = [self._resolve_sample_path(sample_id, suffix) for suffix in _TRIPLET_SUFFIXES]
+    def _delete_triplet_files_locked(self, sample_id: str) -> bool:
+        paths = self._resolve_triplet_paths(sample_id)
         for path in paths:
             try:
-                _check_regular_file_not_symlink(path, sample_id)
+                _check_regular_file_not_symlink(path)
             except FileNotFoundError:
                 continue
         deleted = False
@@ -476,6 +573,8 @@ class TrainingSampleStore:
                 deleted = True
             except FileNotFoundError:
                 continue
+            except IsADirectoryError:
+                raise InvalidSampleIdError("Sample path must not be a directory.") from None
         return deleted
 
     def _prune_locked(self, *, now_ts: float, protected_id: str | None = None) -> None:
@@ -485,35 +584,84 @@ class TrainingSampleStore:
         max_age_seconds = self._config.max_age_days * _SECONDS_PER_DAY
         max_total_bytes = self._config.max_total_mb * _BYTES_PER_MB
 
-        survivors: list[tuple[str, float, CurationStatus, int]] = []
+        survivors: list[_PruningEntry] = []
         for sample_id in self._iter_sample_ids_locked(directory):
             entry = self._read_pruning_entry_locked(directory, sample_id)
             if entry is None:
                 continue
-            sid, sample_ts, status, size = entry
-            if sid != protected_id and (now_ts - sample_ts) > max_age_seconds:
-                self._delete_triplet_files_locked(directory, sid)
+            if entry.sample_id != protected_id and (now_ts - entry.sample_ts) > max_age_seconds:
+                self._delete_triplet_files_locked(entry.sample_id)
             else:
-                survivors.append((sid, sample_ts, status, size))
+                survivors.append(entry)
 
-        total_bytes = sum(item[3] for item in survivors)
+        total_bytes = sum(item.total_bytes for item in survivors)
         if total_bytes <= max_total_bytes:
             return
 
         # Evict unreviewed oldest-first, then curated (confirmed / false_positive) oldest-first.
         survivors.sort(
             key=lambda item: (
-                item[0] == protected_id,
-                item[2] is not CurationStatus.UNREVIEWED,
-                item[1],
-                item[0],
+                item.sample_id == protected_id,
+                item.status is not CurationStatus.UNREVIEWED,
+                item.sample_ts,
+                item.sample_id,
             )
         )
-        for sid, _sample_ts, _status, size in survivors:
-            if total_bytes <= max_total_bytes or sid == protected_id:
+        for item in survivors:
+            if total_bytes <= max_total_bytes or item.sample_id == protected_id:
                 break
-            self._delete_triplet_files_locked(directory, sid)
-            total_bytes -= size
+            self._delete_triplet_files_locked(item.sample_id)
+            total_bytes -= item.total_bytes
+
+    def _replace_label_and_metadata_locked(
+        self,
+        label_path: Path,
+        meta_path: Path,
+        new_label_bytes: bytes,
+        updated: TrainingSampleRecord,
+        sample_ts: float,
+    ) -> TrainingSampleRecord:
+        had_label = False
+        original_label_bytes = b""
+        original_label_mtime = sample_ts
+        try:
+            original_label_bytes, original_label_mtime = _read_regular_file_bounded(
+                label_path, _MAX_LABEL_BYTES
+            )
+            had_label = True
+        except FileNotFoundError:
+            pass
+
+        tmp_label = _write_temp_file(label_path.parent, new_label_bytes, sample_ts)
+        tmp_meta: Path | None = None
+        label_replaced = False
+        try:
+            tmp_meta = _write_temp_file(meta_path.parent, _serialize_metadata(updated), sample_ts)
+            tmp_label.replace(label_path)
+            label_replaced = True
+            tmp_meta.replace(meta_path)
+            return updated
+        except Exception:
+            _remove_files_quietly([tmp_label] + ([tmp_meta] if tmp_meta is not None else []))
+            if label_replaced:
+                if had_label:
+                    restore_tmp: Path | None = None
+                    try:
+                        restore_tmp = _write_temp_file(
+                            label_path.parent,
+                            original_label_bytes,
+                            original_label_mtime,
+                        )
+                        restore_tmp.replace(label_path)
+                        restore_tmp = None
+                    except OSError:
+                        pass
+                    finally:
+                        if restore_tmp is not None:
+                            _remove_files_quietly([restore_tmp])
+                else:
+                    _remove_files_quietly([label_path])
+            raise
 
     def save_sample(
         self,
@@ -624,7 +772,11 @@ class TrainingSampleStore:
             entries: list[tuple[float, str, TrainingSampleRecord]] = []
             for sample_id in self._iter_sample_ids_locked(directory):
                 try:
-                    record, sample_ts, _meta_path = self._load_record_locked(sample_id)
+                    img_path, label_path, meta_path = self._resolve_triplet_paths(sample_id)
+                    for sibling in (img_path, label_path):
+                        with contextlib.suppress(FileNotFoundError):
+                            _check_regular_file_not_symlink(sibling)
+                    record, sample_ts = self._load_record_from_meta_locked(sample_id, meta_path)
                 except (OSError, ValueError):
                     continue
                 if status is not None and record.status is not status:
@@ -640,9 +792,9 @@ class TrainingSampleStore:
     def get_sample(self, sample_id: str) -> TrainingSampleRecord | None:
         """Return metadata for a validated sample ID, or None if absent."""
         with self._lock:
-            self._resolve_triplet_paths(sample_id)
+            _img_path, _label_path, meta_path = self._resolve_triplet_paths(sample_id)
             try:
-                record, _sample_ts, _meta_path = self._load_record_locked(sample_id)
+                record, _sample_ts = self._load_record_from_meta_locked(sample_id, meta_path)
             except FileNotFoundError:
                 return None
             return record
@@ -651,15 +803,24 @@ class TrainingSampleStore:
         """Return the validated regular path to a sample's clean JPEG file."""
         with self._lock:
             img_path = self._resolve_sample_path(sample_id, _IMAGE_SUFFIX)
-            _check_regular_file_not_symlink(img_path, sample_id)
+            _check_regular_file_not_symlink(img_path)
             return img_path
 
     def mark_confirmed(self, sample_id: str) -> TrainingSampleRecord:
-        """Mark a sample confirmed while preserving its YOLO pre-label file."""
+        """Mark a sample confirmed, restoring YOLO pre-labels if previously false_positive."""
         with self._lock:
-            self._resolve_triplet_paths(sample_id)
-            record, sample_ts, meta_path = self._load_record_locked(sample_id)
+            _img_path, label_path, meta_path = self._resolve_triplet_paths(sample_id)
+            record, sample_ts = self._load_record_from_meta_locked(sample_id, meta_path)
             updated = replace(record, status=CurationStatus.CONFIRMED)
+            if record.status is CurationStatus.FALSE_POSITIVE:
+                restored_labels = _render_labels_from_record(record)
+                return self._replace_label_and_metadata_locked(
+                    label_path,
+                    meta_path,
+                    restored_labels,
+                    updated,
+                    sample_ts,
+                )
             tmp_meta = _write_temp_file(meta_path.parent, _serialize_metadata(updated), sample_ts)
             try:
                 tmp_meta.replace(meta_path)
@@ -672,52 +833,20 @@ class TrainingSampleStore:
         """Mark a sample false_positive and rewrite its YOLO label as an empty hard negative."""
         with self._lock:
             _img_path, label_path, meta_path = self._resolve_triplet_paths(sample_id)
-            record, sample_ts, meta_path = self._load_record_locked(sample_id)
-            had_label = False
-            original_label_bytes = b""
-            original_label_mtime = sample_ts
-            try:
-                label_info = _check_regular_file_not_symlink(label_path, sample_id)
-                original_label_bytes = label_path.read_bytes()
-                original_label_mtime = label_info.st_mtime
-                had_label = True
-            except FileNotFoundError:
-                pass
-
+            record, sample_ts = self._load_record_from_meta_locked(sample_id, meta_path)
             updated = replace(record, status=CurationStatus.FALSE_POSITIVE)
-            tmp_label = _write_temp_file(label_path.parent, b"", sample_ts)
-            tmp_meta: Path | None = None
-            label_replaced = False
-            try:
-                tmp_meta = _write_temp_file(
-                    meta_path.parent,
-                    _serialize_metadata(updated),
-                    sample_ts,
-                )
-                tmp_label.replace(label_path)
-                label_replaced = True
-                tmp_meta.replace(meta_path)
-                return updated
-            except Exception:
-                _remove_files_quietly([tmp_label] + ([tmp_meta] if tmp_meta is not None else []))
-                if label_replaced:
-                    if had_label:
-                        with contextlib.suppress(OSError):
-                            restore_tmp = _write_temp_file(
-                                label_path.parent,
-                                original_label_bytes,
-                                original_label_mtime,
-                            )
-                            restore_tmp.replace(label_path)
-                    else:
-                        _remove_files_quietly([label_path])
-                raise
+            return self._replace_label_and_metadata_locked(
+                label_path,
+                meta_path,
+                b"",
+                updated,
+                sample_ts,
+            )
 
     def delete_sample(self, sample_id: str) -> bool:
         """Delete a sample's JPEG, YOLO label, and metadata files safely."""
         with self._lock:
             self._resolve_triplet_paths(sample_id)
-            directory = self._config.directory
-            if not directory.is_dir():
+            if not self._config.directory.is_dir():
                 return False
-            return self._delete_triplet_files_locked(directory, sample_id)
+            return self._delete_triplet_files_locked(sample_id)

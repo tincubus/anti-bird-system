@@ -1,6 +1,6 @@
 import random
 import threading
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -20,6 +20,7 @@ from anti_bird.config import (
     PulseConfig,
     SafetyVetoConfig,
     SnapshotConfig,
+    TrainingSampleConfig,
 )
 from anti_bird.domain import (
     BoundingBox,
@@ -30,9 +31,10 @@ from anti_bird.domain import (
     Point,
     Polygon,
 )
-from anti_bird.observability import SnapshotStore
+from anti_bird.observability import EventKind, EventRecord, SnapshotStore
 from anti_bird.pipeline import DetectionPipeline
 from anti_bird.policy import TriggerPolicy
+from anti_bird.training_samples import SampleCategory, TrainingSampleRecord, TrainingSampleStore
 from tests.fakes import FakeFrameSource, ScriptedDetector, VirtualClock
 
 
@@ -1739,9 +1741,6 @@ def _clean_textured_bgr(width: int = 120, height: int = 100) -> np.ndarray:
 def test_pipeline_harvests_clean_training_samples_alongside_annotated_snapshots(
     tmp_path: Path,
 ) -> None:
-    from anti_bird.config import TrainingSampleConfig
-    from anti_bird.training_samples import SampleCategory, TrainingSampleStore
-
     base = datetime(2026, 12, 29, 10, 0, 0)
     clock = VirtualClock(start_wall=base, start_monotonic=0.0)
     clean_frame_img = _clean_textured_bgr()
@@ -1808,11 +1807,6 @@ def test_pipeline_harvests_clean_training_samples_alongside_annotated_snapshots(
 def test_pipeline_isolates_uncertain_detections_from_policy_and_applies_cooldown(
     tmp_path: Path,
 ) -> None:
-    from collections.abc import Sequence
-
-    from anti_bird.config import TrainingSampleConfig
-    from anti_bird.training_samples import SampleCategory, TrainingSampleStore
-
     base = datetime(2026, 12, 29, 10, 0, 0)
     clock = VirtualClock(start_wall=base, start_monotonic=0.0)
     sample_dir = tmp_path / "samples"
@@ -1897,12 +1891,6 @@ def test_pipeline_isolates_uncertain_detections_from_policy_and_applies_cooldown
 def test_pipeline_isolates_training_sample_errors_and_releases_state_lock(
     tmp_path: Path,
 ) -> None:
-    from collections.abc import Sequence
-
-    from anti_bird.config import TrainingSampleConfig
-    from anti_bird.observability import EventKind, EventRecord
-    from anti_bird.training_samples import SampleCategory, TrainingSampleRecord, TrainingSampleStore
-
     base = datetime(2026, 12, 29, 10, 0, 0)
     clock = VirtualClock(start_wall=base, start_monotonic=0.0)
     config = _make_config(min_detections=1, cooldown_seconds=0.0)
@@ -1997,6 +1985,88 @@ def test_pipeline_isolates_training_sample_errors_and_releases_state_lock(
     assert len(trigger_events) == 1
     assert trigger_events[0].error is not None
     assert "Training sample write failed" in trigger_events[0].error
+
+
+def test_pipeline_hourly_cap_harvests_uncertain_and_isolates_error(tmp_path: Path) -> None:
+    base = datetime(2026, 12, 29, 10, 0, 0)
+    clock = VirtualClock(start_wall=base, start_monotonic=0.0)
+    config = _make_config(
+        min_detections=1,
+        cooldown_seconds=0.0,
+        max_activations_per_hour=1,
+    ).model_copy(
+        update={
+            "training_samples": TrainingSampleConfig(
+                enabled=True,
+                directory=tmp_path / "samples",
+                uncertain_min_confidence=0.15,
+                uncertain_cooldown_seconds=0.0,
+            )
+        }
+    )
+    recorded_events: list[EventRecord] = []
+
+    class _Sink:
+        def emit(self, record: EventRecord) -> None:
+            recorded_events.append(record)
+
+        def close(self) -> None:
+            pass
+
+    class _Detector:
+        def detect(self, frame: Frame) -> Sequence[Detection]:
+            return ()
+
+        def detect_with_uncertain(
+            self,
+            frame: Frame,
+            *,
+            uncertain_min_confidence: float,
+        ) -> tuple[Sequence[Detection], Sequence[Detection]]:
+            bird = _detection_at(50.0, 50.0, confidence=0.9)
+            if frame.sequence == 0:
+                return (bird,), ()
+            return (bird,), (_detection_at(20.0, 20.0, label="cat", confidence=0.2),)
+
+    class _FailOnUncertainStore(TrainingSampleStore):
+        def save_sample(
+            self,
+            frame: Frame,
+            category: SampleCategory,
+            detections: Sequence[Detection],
+            *,
+            timestamp: datetime | None = None,
+        ) -> TrainingSampleRecord | None:
+            if category is SampleCategory.UNCERTAIN:
+                raise OSError("uncertain disk error")
+            return super().save_sample(frame, category, detections, timestamp=timestamp)
+
+    summary = DetectionPipeline(
+        config=config,
+        frame_source=FakeFrameSource(
+            clock,
+            [(base, 0.0), (base + timedelta(seconds=1.0), 1.0)],
+            images=[_clean_textured_bgr(), _clean_textured_bgr()],
+        ),
+        detector=_Detector(),
+        actuator=DryRunActuator(),
+        clock=clock,
+        event_sink=_Sink(),
+        training_sample_store=_FailOnUncertainStore(
+            config=config.training_samples,
+            detector_config=config.detector,
+            clock=clock,
+        ),
+    ).run()
+
+    assert summary.pulses_fired == 1
+    assert summary.decision_counts == {
+        DecisionKind.TRIGGERED: 1,
+        DecisionKind.HOURLY_CAP_REACHED: 1,
+    }
+    cap_events = [ev for ev in recorded_events if ev.event is EventKind.HOURLY_CAP_SUPPRESSED]
+    assert len(cap_events) == 1
+    assert cap_events[0].error == "Training sample write failed (OSError)."
 
 
 
