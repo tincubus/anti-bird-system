@@ -16,7 +16,7 @@ from anti_bird.config import DetectorConfig
 from anti_bird.domain import BoundingBox, Detection, Frame
 
 _LETTERBOX_FILL_VALUE = 114
-_CPU_PROVIDER = "CPUExecutionProvider"
+CPU_PROVIDER = "CPUExecutionProvider"
 
 OutputLayout = Literal["canonical", "transposed"]
 
@@ -127,15 +127,6 @@ def _resolve_predictions_layout(
     return np.asarray(raw_output[0], dtype=np.float32), "transposed"
 
 
-def _normalize_predictions(
-    raw_output: NDArray[np.float32],
-    min_features: int,
-) -> NDArray[np.float32]:
-    """Convert YOLO output tensor to shape (num_anchors, 4 + num_classes)."""
-    predictions, _layout = _resolve_predictions_layout(raw_output, min_features)
-    return predictions
-
-
 def _nms_indices(
     boxes: NDArray[np.float64],
     scores: NDArray[np.float64],
@@ -207,7 +198,7 @@ class OnnxYoloDetector:
         try:
             self._session: Any = ort.InferenceSession(
                 str(model_path),
-                providers=[_CPU_PROVIDER],
+                providers=[CPU_PROVIDER],
             )
         except Exception as exc:
             raise ValueError(
@@ -238,26 +229,44 @@ class OnnxYoloDetector:
             raw_outputs = self._session.run([self._output_name], {self._input_name: input_tensor})
         except Exception as exc:
             raise ValueError(f"ONNX inference failed ({type(exc).__name__}).") from exc
-        return np.asarray(raw_outputs[0], dtype=np.float32), meta
+        try:
+            raw_array = np.asarray(raw_outputs[0], dtype=np.float32)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                "ONNX model output could not be converted to float32 tensor "
+                f"({type(exc).__name__})."
+            ) from exc
+        return raw_array, meta
 
     def probe_contract(self, frame: Frame) -> OnnxContractInfo:
         """Run one forward pass and return validated CPU ONNX contract metadata."""
-        raw_output, _meta = self._run_raw_inference(frame)
-        _predictions, layout = _resolve_predictions_layout(raw_output, self._min_features)
+        providers = tuple(str(provider) for provider in self._session.get_providers())
+        if providers != (CPU_PROVIDER,):
+            providers_str = ", ".join(providers) or "none"
+            raise ValueError(
+                f"ONNX model validation must run strictly on {CPU_PROVIDER}, got: {providers_str}."
+            )
         input_meta = self._session.get_inputs()[0]
         output_meta = self._session.get_outputs()[0]
+        output_type = str(output_meta.type)
+        if output_type != "tensor(float)":
+            raise ValueError(
+                f"ONNX model output must be float32 ('tensor(float)'), got '{output_type}'."
+            )
+        raw_output, _meta = self._run_raw_inference(frame)
+        _predictions, layout = _resolve_predictions_layout(raw_output, self._min_features)
         return OnnxContractInfo(
-            providers=tuple(str(provider) for provider in self._session.get_providers()),
+            providers=providers,
             input_type=str(input_meta.type),
             input_shape=tuple(input_meta.shape),
-            output_type=str(output_meta.type),
+            output_type=output_type,
             output_shape=tuple(int(dim) for dim in raw_output.shape),
             output_layout=layout,
         )
 
     def _run_detection(self, frame: Frame, min_confidence: float) -> tuple[Detection, ...]:
         raw_output, meta = self._run_raw_inference(frame)
-        predictions = _normalize_predictions(raw_output, self._min_features)
+        predictions, _layout = _resolve_predictions_layout(raw_output, self._min_features)
         candidates_by_label: dict[
             str, tuple[list[tuple[float, float, float, float]], list[float]]
         ] = {}

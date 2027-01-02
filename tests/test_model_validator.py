@@ -2,17 +2,24 @@
 
 from __future__ import annotations
 
+import subprocess
+import sys
 from pathlib import Path
+from typing import Any
 
+import cv2
 import numpy as np
 import pytest
-from onnx import TensorProto
+from numpy.typing import NDArray
+from onnx import TensorProto, helper, numpy_helper
 from typer.testing import CliRunner
 
+from anti_bird.adapters.onnx_detector import OnnxYoloDetector
 from anti_bird.cli import app
 from anti_bird.config import AppConfig, DetectorConfig, load_config
+from anti_bird.domain import Detection, Frame
 from anti_bird.model_validator import ModelValidationError, validate_model
-from tests.onnx_helpers import write_constant_yolo_model
+from tests.onnx_helpers import save_model, write_constant_yolo_model
 
 _BASE_CONFIG_YAML = """
 protected_zone:
@@ -63,13 +70,114 @@ def _load_app_config(tmp_path: Path, content: str = _BASE_CONFIG_YAML) -> AppCon
     return load_config(_write_config(tmp_path, content))
 
 
+def _write_image(path: Path, value: int = 0, *, width: int = 64, height: int = 64) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    img = np.full((height, width, 3), value, dtype=np.uint8)
+    assert cv2.imwrite(str(path), img)
+    return path
+
+
+def _write_label(path: Path, text: str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def _write_typed_output_yolo_model(
+    path: Path,
+    output_array: NDArray[Any],
+    *,
+    output_type: int,
+    input_size: int = 64,
+) -> Path:
+    output_f32 = np.asarray(output_array, dtype=np.float32)
+    initializers = [
+        numpy_helper.from_array(output_f32, name="const_out"),
+        numpy_helper.from_array(np.array(0.0, dtype=np.float32), name="zero"),
+    ]
+    nodes = [
+        helper.make_node("ReduceMax", ["images"], ["img_max"], keepdims=0),
+        helper.make_node("Mul", ["img_max", "zero"], ["zero_term"]),
+        helper.make_node("Add", ["const_out", "zero_term"], ["out_f32"]),
+        helper.make_node("Cast", ["out_f32"], ["output0"], to=output_type),
+    ]
+    graph = helper.make_graph(
+        nodes=nodes,
+        name="typed_output_yolo",
+        inputs=[
+            helper.make_tensor_value_info(
+                "images", TensorProto.FLOAT, [1, 3, input_size, input_size]
+            )
+        ],
+        outputs=[helper.make_tensor_value_info("output0", output_type, list(output_f32.shape))],
+        initializer=initializers,
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)])
+    model.ir_version = 9
+    return save_model(model, path)
+
+
+def _write_threshold_switched_yolo_model(
+    path: Path,
+    bright_output: NDArray[np.float32],
+    dark_output: NDArray[np.float32],
+    *,
+    input_size: int = 64,
+    threshold: float = 0.5,
+) -> Path:
+    """Build a real ONNX model returning bright_output when max(images) > threshold else dark."""
+    bright_f32 = np.asarray(bright_output, dtype=np.float32)
+    dark_f32 = np.asarray(dark_output, dtype=np.float32)
+    assert bright_f32.shape == dark_f32.shape
+    initializers = [
+        numpy_helper.from_array(bright_f32, name="bright_out"),
+        numpy_helper.from_array(dark_f32, name="dark_out"),
+        numpy_helper.from_array(np.array(threshold, dtype=np.float32), name="thresh"),
+    ]
+    nodes = [
+        helper.make_node("ReduceMax", ["images"], ["img_max"], keepdims=0),
+        helper.make_node("Greater", ["img_max", "thresh"], ["is_bright"]),
+        helper.make_node("Where", ["is_bright", "bright_out", "dark_out"], ["output0"]),
+    ]
+    graph = helper.make_graph(
+        nodes=nodes,
+        name="switched_yolo",
+        inputs=[
+            helper.make_tensor_value_info(
+                "images", TensorProto.FLOAT, [1, 3, input_size, input_size]
+            )
+        ],
+        outputs=[
+            helper.make_tensor_value_info("output0", TensorProto.FLOAT, list(bright_f32.shape))
+        ],
+        initializer=initializers,
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)])
+    model.ir_version = 9
+    return save_model(model, path)
+
+
+def _write_veto_recall_fixture(tmp_path: Path, model_name: str) -> tuple[Path, Path]:
+    """Create a real ONNX model detecting person on bright image and missing on dark image."""
+    bright = np.zeros((1, 7, 1), dtype=np.float32)
+    bright[0, :, 0] = [32.0, 32.0, 32.0, 32.0, 0.0, 0.95, 0.0]
+    dark = np.zeros((1, 7, 1), dtype=np.float32)
+    model_path = _write_threshold_switched_yolo_model(tmp_path / model_name, bright, dark)
+
+    val_dir = tmp_path / "val"
+    _write_image(val_dir / "img1.png", value=200)
+    _write_label(val_dir / "img1.txt", "1 0.5 0.5 0.5 0.5\n")
+    _write_image(val_dir / "img2.png", value=40)
+    _write_label(val_dir / "img2.txt", "1 0.5 0.5 0.5 0.5\n")
+    return model_path, val_dir
+
+
 def test_validate_model_accepts_canonical_and_transposed_layouts(tmp_path: Path) -> None:
     cfg = _load_app_config(tmp_path)
     # Canonical (1, 4+C=7, N=4)
-    canonical_out = np.zeros((1, 7, 4), dtype=np.float32)
     canonical_path = write_constant_yolo_model(
         tmp_path / "canonical.onnx",
-        canonical_out,
+        np.zeros((1, 7, 4), dtype=np.float32),
         input_size=64,
     )
     canonical_report = validate_model(cfg, canonical_path, warmup=1, benchmark_runs=2)
@@ -81,18 +189,40 @@ def test_validate_model_accepts_canonical_and_transposed_layouts(tmp_path: Path)
     assert canonical_report.contract.output_layout == "canonical"
     assert canonical_report.bird_class_ids == {0: "bird"}
     assert canonical_report.veto_class_ids == {1: "person", 2: "cat"}
+    with pytest.raises(TypeError):
+        canonical_report.bird_class_ids[9] = "x"  # type: ignore[index]
 
     # Transposed (1, N=4, 4+C=7)
-    transposed_out = np.zeros((1, 4, 7), dtype=np.float32)
     transposed_path = write_constant_yolo_model(
         tmp_path / "transposed.onnx",
-        transposed_out,
+        np.zeros((1, 4, 7), dtype=np.float32),
         input_size=64,
     )
     transposed_report = validate_model(cfg, transposed_path, warmup=1, benchmark_runs=2)
     assert transposed_report.passed is True
     assert transposed_report.contract.output_shape == (1, 4, 7)
     assert transposed_report.contract.output_layout == "transposed"
+
+    # COCO-sized transposed fixture (1, N=5, 4+C=84) remains valid even with max_class_id=16.
+    coco_transposed_path = write_constant_yolo_model(
+        tmp_path / "coco_transposed.onnx",
+        np.zeros((1, 5, 84), dtype=np.float32),
+        input_size=64,
+    )
+    coco_cfg = cfg.model_copy(
+        update={
+            "detector": DetectorConfig(
+                input_size=64,
+                bird_class_ids={14: "bird"},
+                veto_class_ids={0: "person", 15: "cat", 16: "dog"},
+            ),
+            "safety_veto": cfg.safety_veto.model_copy(
+                update={"veto_labels": ("person", "cat", "dog")}
+            ),
+        }
+    )
+    coco_report = validate_model(coco_cfg, coco_transposed_path, warmup=0, benchmark_runs=1)
+    assert coco_report.contract.output_layout == "transposed"
 
 
 @pytest.mark.parametrize(
@@ -119,6 +249,23 @@ def test_validate_model_rejects_invalid_onnx_io_contract(
     )
 
     with pytest.raises(ModelValidationError, match=match):
+        validate_model(cfg, model_path)
+
+
+@pytest.mark.parametrize("output_type", [TensorProto.DOUBLE, TensorProto.INT64])
+def test_validate_model_rejects_non_float32_output_dtype(
+    tmp_path: Path,
+    output_type: int,
+) -> None:
+    cfg = _load_app_config(tmp_path)
+    model_path = _write_typed_output_yolo_model(
+        tmp_path / "bad_out_dtype.onnx",
+        np.zeros((1, 7, 4), dtype=np.float32),
+        output_type=output_type,
+        input_size=64,
+    )
+
+    with pytest.raises(ModelValidationError, match="float32"):
         validate_model(cfg, model_path)
 
 
@@ -163,9 +310,42 @@ def test_validate_model_rejects_non_finite_output_and_out_of_bounds_classes(
     with pytest.raises(ModelValidationError, match="out of range"):
         validate_model(cfg, small_path)
 
+    # Realistic canonical models with too few classes and many anchors must NOT flip to transposed.
+    for shape in [(1, 6, 8400), (1, 5, 525)]:
+        canonical_oob_path = write_constant_yolo_model(
+            tmp_path / f"oob_{shape[1]}x{shape[2]}.onnx",
+            np.zeros(shape, dtype=np.float32),
+            input_size=64,
+        )
+        with pytest.raises(ModelValidationError, match="appears to be canonical"):
+            validate_model(cfg, canonical_oob_path, warmup=0, benchmark_runs=1)
+
     # Missing model file.
     with pytest.raises(ModelValidationError, match="not found"):
         validate_model(cfg, tmp_path / "missing.onnx")
+
+
+def test_validate_model_enforces_app_config_label_checks_when_model_path_omitted(
+    tmp_path: Path,
+) -> None:
+    model_path = write_constant_yolo_model(
+        tmp_path / "model.onnx",
+        np.zeros((1, 7, 4), dtype=np.float32),
+        input_size=64,
+    )
+    disjoint_veto_yaml = _BASE_CONFIG_YAML.replace("    - person\n    - cat\n", "    - dog\n")
+    disjoint_veto_cfg = _load_app_config(tmp_path, disjoint_veto_yaml)
+    assert disjoint_veto_cfg.detector.model_path is None
+    with pytest.raises(ModelValidationError, match="safety_veto.veto_labels"):
+        validate_model(disjoint_veto_cfg, model_path, warmup=0, benchmark_runs=1)
+
+    empty_veto_yaml = _BASE_CONFIG_YAML.replace(
+        "  veto_class_ids:\n    1: person\n    2: cat\n",
+        "  veto_class_ids: {}\n",
+    )
+    empty_veto_cfg = _load_app_config(tmp_path, empty_veto_yaml)
+    with pytest.raises(ModelValidationError, match="safety_veto.veto_labels"):
+        validate_model(empty_veto_cfg, model_path, warmup=0, benchmark_runs=1)
 
 
 def test_cli_validate_model_reports_contract_pass_and_failure(tmp_path: Path) -> None:
@@ -222,25 +402,23 @@ def test_validate_model_latency_excludes_warmup_and_computes_percentiles(
         np.zeros((1, 7, 4), dtype=np.float32),
         input_size=64,
     )
+    real_detect = OnnxYoloDetector.detect
+    detect_calls = 0
+
+    def _counting_detect(self: OnnxYoloDetector, frame: Frame) -> tuple[Detection, ...]:
+        nonlocal detect_calls
+        detect_calls += 1
+        return tuple(real_detect(self, frame))
+
+    monkeypatch.setattr(OnnxYoloDetector, "detect", _counting_detect)
+
     # 5 benchmark runs with durations [10, 20, 30, 40, 100] ms (seconds pairs).
-    ticks = iter(
-        [
-            0.000,
-            0.010,
-            1.000,
-            1.020,
-            2.000,
-            2.030,
-            3.000,
-            3.040,
-            4.000,
-            4.100,
-        ]
-    )
+    ticks = iter([0.000, 0.010, 1.000, 1.020, 2.000, 2.030, 3.000, 3.040, 4.000, 4.100])
     monkeypatch.setattr("anti_bird.model_validator.time.perf_counter", lambda: next(ticks))
 
     report = validate_model(cfg, model_path, warmup=2, benchmark_runs=5)
 
+    assert detect_calls == 7  # 2 unmeasured warm-up calls + 5 timed calls
     assert report.latency.warmup_runs == 2
     assert report.latency.benchmark_runs == 5
     # np.percentile([10, 20, 30, 40, 100], [50, 95]) == [30.0, 88.0]
@@ -305,21 +483,6 @@ def test_cli_validate_model_rejects_invalid_numeric_flags(
     assert "error:" in result.output.lower()
 
 
-def _write_image(path: Path, value: int = 0, *, width: int = 64, height: int = 64) -> Path:
-    import cv2
-
-    path.parent.mkdir(parents=True, exist_ok=True)
-    img = np.full((height, width, 3), value, dtype=np.uint8)
-    assert cv2.imwrite(str(path), img)
-    return path
-
-
-def _write_label(path: Path, text: str) -> Path:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text, encoding="utf-8")
-    return path
-
-
 @pytest.mark.parametrize("layout", ["images_val", "images_flat", "flat"])
 def test_validate_model_discovers_all_supported_yolo_layouts(
     tmp_path: Path,
@@ -346,6 +509,8 @@ def test_validate_model_discovers_all_supported_yolo_layouts(
     # Background image with empty/whitespace .txt and an unconfigured class ID (class 99)
     _write_image(img_dir / "bg_other.jpeg", value=60)
     _write_label(lbl_dir / "bg_other.txt", "\n99 0.5 0.5 0.2 0.2\n")
+    # .bmp matches local_media_source.SUPPORTED_IMAGE_EXTENSIONS
+    _write_image(img_dir / "bg_bmp.bmp", value=80)
 
     report = validate_model(
         cfg,
@@ -356,12 +521,12 @@ def test_validate_model_discovers_all_supported_yolo_layouts(
     )
 
     assert report.evaluation is not None
-    assert report.evaluation.images_evaluated == 3
+    assert report.evaluation.images_evaluated == 4
     by_label = {m.label: m for m in report.evaluation.class_metrics}
     assert by_label["bird"].gt_count == 1
     assert by_label["bird"].tp == 1
-    # Constant model also predicts the bird box on both background images -> 2 FP.
-    assert by_label["bird"].fp == 2
+    # Constant model also predicts the bird box on all three background images -> 3 FP.
+    assert by_label["bird"].fp == 3
     assert by_label["bird"].fn == 0
 
 
@@ -418,6 +583,13 @@ def test_validate_model_clamps_edge_yolo_boxes_and_rejects_bad_datasets(tmp_path
     with pytest.raises(ModelValidationError, match="Unable to read"):
         validate_model(cfg, model_path, val_dir=corrupt_dir, warmup=0, benchmark_runs=1)
 
+    # Broken symlink for YOLO label file must fail loudly (never silently drop GT boxes)
+    symlink_dir = tmp_path / "symlink_val"
+    _write_image(symlink_dir / "img.jpg")
+    (symlink_dir / "img.txt").symlink_to(tmp_path / "does_not_exist.txt")
+    with pytest.raises(ModelValidationError, match="Broken symlink"):
+        validate_model(cfg, model_path, val_dir=symlink_dir, warmup=0, benchmark_runs=1)
+
 
 @pytest.mark.parametrize(
     "bad_line",
@@ -450,50 +622,6 @@ def test_validate_model_rejects_malformed_yolo_label_lines(
 
     with pytest.raises(ModelValidationError, match="Malformed YOLO label"):
         validate_model(cfg, model_path, val_dir=val_dir, warmup=0, benchmark_runs=1)
-
-
-def _write_threshold_switched_yolo_model(
-    path: Path,
-    bright_output: np.ndarray,
-    dark_output: np.ndarray,
-    *,
-    input_size: int = 64,
-    threshold: float = 0.5,
-) -> Path:
-    """Build a real ONNX model returning bright_output when max(images) > threshold else dark."""
-    from onnx import helper, numpy_helper
-
-    from tests.onnx_helpers import save_model
-
-    bright_f32 = np.asarray(bright_output, dtype=np.float32)
-    dark_f32 = np.asarray(dark_output, dtype=np.float32)
-    assert bright_f32.shape == dark_f32.shape
-    initializers = [
-        numpy_helper.from_array(bright_f32, name="bright_out"),
-        numpy_helper.from_array(dark_f32, name="dark_out"),
-        numpy_helper.from_array(np.array(threshold, dtype=np.float32), name="thresh"),
-    ]
-    nodes = [
-        helper.make_node("ReduceMax", ["images"], ["img_max"], keepdims=0),
-        helper.make_node("Greater", ["img_max", "thresh"], ["is_bright"]),
-        helper.make_node("Where", ["is_bright", "bright_out", "dark_out"], ["output0"]),
-    ]
-    graph = helper.make_graph(
-        nodes=nodes,
-        name="switched_yolo",
-        inputs=[
-            helper.make_tensor_value_info(
-                "images", TensorProto.FLOAT, [1, 3, input_size, input_size]
-            )
-        ],
-        outputs=[
-            helper.make_tensor_value_info("output0", TensorProto.FLOAT, list(bright_f32.shape))
-        ],
-        initializer=initializers,
-    )
-    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)])
-    model.ir_version = 9
-    return save_model(model, path)
 
 
 def test_validate_model_computes_exact_prf1_with_iou_boundary_and_duplicate_fp(
@@ -620,19 +748,7 @@ def test_cli_validate_model_prints_per_class_metrics_table(tmp_path: Path) -> No
 
 def test_cli_validate_model_safety_veto_recall_gate_fails_and_names_class(tmp_path: Path) -> None:
     cfg_path = _write_config(tmp_path)
-    # Bright image detects person; dark image misses person.
-    # person: 1/2 = 0.500 < 0.900 -> FAIL!
-    # cat: 0 GT -> must NOT fail!
-    bright = np.zeros((1, 7, 1), dtype=np.float32)
-    bright[0, :, 0] = [32.0, 32.0, 32.0, 32.0, 0.0, 0.95, 0.0]
-    dark = np.zeros((1, 7, 1), dtype=np.float32)
-    model_path = _write_threshold_switched_yolo_model(tmp_path / "veto_fail.onnx", bright, dark)
-
-    val_dir = tmp_path / "val"
-    _write_image(val_dir / "img1.png", value=200)
-    _write_label(val_dir / "img1.txt", "1 0.5 0.5 0.5 0.5\n")
-    _write_image(val_dir / "img2.png", value=40)
-    _write_label(val_dir / "img2.txt", "1 0.5 0.5 0.5 0.5\n")
+    model_path, val_dir = _write_veto_recall_fixture(tmp_path, "veto_fail.onnx")
 
     result = CliRunner().invoke(
         app,
@@ -662,20 +778,9 @@ def test_cli_validate_model_safety_veto_recall_gate_fails_and_names_class(tmp_pa
 def test_validate_model_veto_recall_gate_boundary_zero_gt_and_narrowed_labels(
     tmp_path: Path,
 ) -> None:
-    # Exact boundary: person recall 0.500 == min_veto_recall 0.500 -> PASS.
-    # cat has 0 GT -> does NOT fail even when threshold is 0.90.
-    bright = np.zeros((1, 7, 1), dtype=np.float32)
-    bright[0, :, 0] = [32.0, 32.0, 32.0, 32.0, 0.0, 0.95, 0.0]
-    dark = np.zeros((1, 7, 1), dtype=np.float32)
-    model_path = _write_threshold_switched_yolo_model(tmp_path / "veto_ok.onnx", bright, dark)
-
-    val_dir = tmp_path / "val"
-    _write_image(val_dir / "img1.png", value=200)
-    _write_label(val_dir / "img1.txt", "1 0.5 0.5 0.5 0.5\n")
-    _write_image(val_dir / "img2.png", value=40)
-    _write_label(val_dir / "img2.txt", "1 0.5 0.5 0.5 0.5\n")
-
+    model_path, val_dir = _write_veto_recall_fixture(tmp_path, "veto_ok.onnx")
     cfg_path = _write_config(tmp_path)
+
     exact_result = CliRunner().invoke(
         app,
         [
@@ -697,9 +802,11 @@ def test_validate_model_veto_recall_gate_boundary_zero_gt_and_narrowed_labels(
     assert exact_result.exit_code == 0, exact_result.output
     assert "Safety Veto Recall Gate: PASS" in exact_result.output
 
-    # Narrow safety_veto.veto_labels to ["cat"] only: person (recall 0.5 < 0.9) is NOT gated.
+    # Narrow safety_veto.veto_labels to ["cat"] only: person (recall 0.5 < 0.9) is NOT gated
+    # and must still be displayed with role "veto (ungated)", never "bird".
     narrow_yaml = _BASE_CONFIG_YAML.replace("    - person\n    - cat\n", "    - cat\n")
-    narrow_cfg = _load_app_config(tmp_path, narrow_yaml)
+    narrow_cfg_path = _write_config(tmp_path, narrow_yaml)
+    narrow_cfg = load_config(narrow_cfg_path)
     narrow_report = validate_model(
         narrow_cfg,
         model_path,
@@ -712,16 +819,36 @@ def test_validate_model_veto_recall_gate_boundary_zero_gt_and_narrowed_labels(
     assert narrow_report.evaluation is not None
     assert narrow_report.evaluation.veto_failures == ()
     by_label = {m.label: m for m in narrow_report.evaluation.class_metrics}
-    assert by_label["person"].is_veto is False
+    assert by_label["person"].role == "veto"
+    assert by_label["person"].is_gated is False
     assert by_label["person"].recall == pytest.approx(0.5)
-    assert by_label["cat"].is_veto is True
+    assert by_label["cat"].role == "veto"
+    assert by_label["cat"].is_gated is True
     assert by_label["cat"].gt_count == 0
 
+    narrow_cli = CliRunner().invoke(
+        app,
+        [
+            "validate-model",
+            "--config",
+            str(narrow_cfg_path),
+            "--model",
+            str(model_path),
+            "--val-dir",
+            str(val_dir),
+            "--min-veto-recall",
+            "0.9",
+            "--warmup",
+            "0",
+            "--benchmark-runs",
+            "1",
+        ],
+    )
+    assert narrow_cli.exit_code == 0, narrow_cli.output
+    assert "veto (ungated)" in narrow_cli.output
 
-def test_validate_model_never_imports_torch_or_ultralytics(tmp_path: Path) -> None:
-    import subprocess
-    import sys
 
+def test_validate_model_cli_never_imports_torch_or_ultralytics(tmp_path: Path) -> None:
     cfg_path = _write_config(tmp_path)
     model_path = write_constant_yolo_model(
         tmp_path / "clean.onnx",
@@ -733,12 +860,15 @@ def test_validate_model_never_imports_torch_or_ultralytics(tmp_path: Path) -> No
     _write_label(val_dir / "img.txt", "")
 
     code = (
-        "import sys; from pathlib import Path; "
-        "from anti_bird.config import load_config; "
-        "from anti_bird.model_validator import validate_model; "
-        f"cfg = load_config(Path({str(cfg_path)!r})); "
-        f"validate_model(cfg, Path({str(model_path)!r}), val_dir=Path({str(val_dir)!r}), "
-        "warmup=0, benchmark_runs=1); "
+        "import sys; "
+        "from typer.testing import CliRunner; "
+        "from anti_bird.cli import app; "
+        "res = CliRunner().invoke(app, ["
+        f"'validate-model', '--config', {str(cfg_path)!r}, "
+        f"'--model', {str(model_path)!r}, "
+        f"'--val-dir', {str(val_dir)!r}, "
+        "'--warmup', '0', '--benchmark-runs', '1']); "
+        "assert res.exit_code == 0, res.output; "
         "forbidden = [m for m in ('torch', 'ultralytics') if m in sys.modules]; "
         "assert not forbidden, f'Forbidden modules imported: {forbidden}'"
     )

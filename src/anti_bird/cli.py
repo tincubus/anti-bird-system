@@ -7,7 +7,7 @@ import math
 import signal
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -645,10 +645,16 @@ def test_deterrent(
     typer.echo(f"Segment: ON {resolved_on:.1f}s / OFF {resolved_off:.1f}s")
 
 
-def _format_class_map(class_map: dict[int, str]) -> str:
+def _format_class_map(class_map: Mapping[int, str]) -> str:
     if not class_map:
         return "none"
     return ", ".join(f"{class_id}: {label}" for class_id, label in sorted(class_map.items()))
+
+
+def _format_class_role(role: str, *, is_gated: bool) -> str:
+    if role == "veto" and not is_gated:
+        return "veto (ungated)"
+    return role
 
 
 def _echo_evaluation_table(report: ModelValidationReport) -> None:
@@ -660,15 +666,17 @@ def _echo_evaluation_table(report: ModelValidationReport) -> None:
         f"({evaluation.layout}, {evaluation.images_evaluated} images, "
         f"IoU >= {evaluation.iou_threshold:.2f})"
     )
-    label_width = max(len("Class"), *(len(m.label) for m in evaluation.class_metrics))
+    roles = [_format_class_role(m.role, is_gated=m.is_gated) for m in evaluation.class_metrics]
+    label_width = max([len("Class"), *(len(m.label) for m in evaluation.class_metrics)])
+    role_width = max([len("Role"), *(len(r) for r in roles)])
     header = (
-        f"  {'Class':<{label_width}}  {'Role':<4}  {'GT':>4}  {'TP':>4}  {'FP':>4}  {'FN':>4}  "
+        f"  {'Class':<{label_width}}  {'Role':<{role_width}}  "
+        f"{'GT':>4}  {'TP':>4}  {'FP':>4}  {'FN':>4}  "
         f"{'Precision':>9}  {'Recall':>6}  {'F1':>6}"
     )
     typer.echo(header)
     typer.echo("  " + "-" * (len(header) - 2))
-    for metric in evaluation.class_metrics:
-        role = "veto" if metric.is_veto else "bird"
+    for metric, role in zip(evaluation.class_metrics, roles, strict=True):
         precision_str = f"{metric.precision:.3f}" if (metric.tp + metric.fp) > 0 else "n/a"
         recall_str = f"{metric.recall:.3f}" if metric.gt_count > 0 else "n/a"
         f1_str = (
@@ -677,7 +685,7 @@ def _echo_evaluation_table(report: ModelValidationReport) -> None:
             else "n/a"
         )
         typer.echo(
-            f"  {metric.label:<{label_width}}  {role:<4}  "
+            f"  {metric.label:<{label_width}}  {role:<{role_width}}  "
             f"{metric.gt_count:>4}  {metric.tp:>4}  {metric.fp:>4}  {metric.fn:>4}  "
             f"{precision_str:>9}  {recall_str:>6}  {f1_str:>6}"
         )
