@@ -21,13 +21,13 @@ from anti_bird.adapters.onnx_detector import OnnxContractInfo, OnnxYoloDetector
 from anti_bird.config import AppConfig
 from anti_bird.domain import BoundingBox, Detection, Frame
 from anti_bird.secrets import redact_urls_in_text
+from anti_bird.yolo_labels import parse_yolo_line
 
 DEFAULT_MIN_VETO_RECALL = 0.90
 DEFAULT_WARMUP_RUNS = 3
 DEFAULT_BENCHMARK_RUNS = 10
 DEFAULT_IOU_THRESHOLD = 0.5
 _DUMMY_TIMESTAMP = datetime(2026, 1, 1, tzinfo=UTC)
-_NON_NEG_INT_PATTERN = re.compile(r"[0-9]+")
 # Guards large-N YOLO exports (e.g., 160/320/640 -> 525/2100/8400 anchors) with too few
 # features from silently flipping layout in either direction, while keeping small transposed
 # COCO-sized fixtures like (1, 5, 84) valid.
@@ -308,43 +308,15 @@ def _parse_yolo_labels(
 
     boxes_by_label: dict[str, list[BoundingBox]] = {}
     for line_no, raw_line in enumerate(content.splitlines(), start=1):
-        stripped = raw_line.strip()
-        if not stripped:
-            continue
-        parts = stripped.split()
-        if len(parts) != 5:
-            raise ModelValidationError(
-                f"Malformed YOLO label in {label_path}:{line_no} (expected 5 fields)."
-            )
-        raw_class_id = parts[0]
-        if not _NON_NEG_INT_PATTERN.fullmatch(raw_class_id):
-            raise ModelValidationError(
-                f"Malformed YOLO label in {label_path}:{line_no} "
-                "(class_id must be a non-negative integer)."
-            )
-        class_id = int(raw_class_id)
         try:
-            cx, cy, box_w, box_h = (float(token) for token in parts[1:])
-        except ValueError:
+            parsed = parse_yolo_line(raw_line)
+        except ValueError as exc:
             raise ModelValidationError(
-                f"Malformed YOLO label in {label_path}:{line_no} "
-                "(coordinates must be finite numbers)."
+                f"Malformed YOLO label in {label_path}:{line_no} ({exc})."
             ) from None
-        if not all(math.isfinite(val) for val in (cx, cy, box_w, box_h)):
-            raise ModelValidationError(
-                f"Malformed YOLO label in {label_path}:{line_no} "
-                "(coordinates must be finite numbers)."
-            )
-        if not (
-            0.0 <= cx <= 1.0
-            and 0.0 <= cy <= 1.0
-            and 0.0 < box_w <= 1.0
-            and 0.0 < box_h <= 1.0
-        ):
-            raise ModelValidationError(
-                f"Malformed YOLO label in {label_path}:{line_no} "
-                "(normalized cx/cy must be in [0, 1] and w/h in (0, 1])."
-            )
+        if parsed is None:
+            continue
+        class_id, cx, cy, box_w, box_h = parsed
 
         x1 = max(0.0, min(float(width), (cx - box_w / 2.0) * width))
         y1 = max(0.0, min(float(height), (cy - box_h / 2.0) * height))

@@ -8,7 +8,6 @@ import io
 import math
 import os
 import random
-import re
 import shutil
 import tarfile
 import tempfile
@@ -30,6 +29,7 @@ from anti_bird.training_samples import (
     TrainingSampleStore,
     validate_sample_id,
 )
+from anti_bird.yolo_labels import parse_yolo_line
 
 DEFAULT_VAL_RATIO = 0.2
 DEFAULT_SEED = 42
@@ -38,7 +38,6 @@ _DETERMINISTIC_MTIME = 0
 _TAR_DIR_MODE = 0o755
 _TAR_FILE_MODE = 0o644
 _CURATED_STATUSES = (CurationStatus.CONFIRMED, CurationStatus.FALSE_POSITIVE)
-_NON_NEG_INT_PATTERN = re.compile(r"[0-9]+")
 _UMASK_LOCK = threading.Lock()
 
 
@@ -85,7 +84,8 @@ class _UnusedClock:
 
 def _current_umask() -> int:
     try:
-        for line in Path("/proc/self/status").read_text(encoding="ascii").splitlines():
+        status_text = Path("/proc/self/status").read_text(encoding="utf-8", errors="replace")
+        for line in status_text.splitlines():
             if line.startswith("Umask:"):
                 return int(line.split(":", 1)[1].strip(), 8)
     except (OSError, ValueError):
@@ -129,35 +129,15 @@ def _count_label_instances(
             f"Unable to decode YOLO label file for sample {sample_id!r} as UTF-8."
         ) from None
     for line_no, raw_line in enumerate(content.splitlines(), start=1):
-        stripped = raw_line.strip()
-        if not stripped:
+        try:
+            parsed = parse_yolo_line(raw_line)
+        except ValueError as exc:
+            raise DatasetExportError(
+                f"Malformed YOLO label for sample {sample_id!r} line {line_no} ({exc})."
+            ) from None
+        if parsed is None:
             continue
-        parts = stripped.split()
-        if len(parts) != 5 or not _NON_NEG_INT_PATTERN.fullmatch(parts[0]):
-            raise DatasetExportError(
-                f"Malformed YOLO label for sample {sample_id!r} line {line_no}."
-            )
-        try:
-            class_id = int(parts[0])
-        except ValueError:
-            raise DatasetExportError(
-                f"Malformed YOLO class ID for sample {sample_id!r} line {line_no}."
-            ) from None
-        try:
-            cx, cy, box_w, box_h = (float(token) for token in parts[1:])
-        except ValueError:
-            raise DatasetExportError(
-                f"Malformed YOLO label coordinates for sample {sample_id!r} line {line_no}."
-            ) from None
-        if not all(math.isfinite(val) for val in (cx, cy, box_w, box_h)) or not (
-            0.0 <= cx <= 1.0
-            and 0.0 <= cy <= 1.0
-            and 0.0 < box_w <= 1.0
-            and 0.0 < box_h <= 1.0
-        ):
-            raise DatasetExportError(
-                f"Invalid YOLO label bounds for sample {sample_id!r} line {line_no}."
-            )
+        class_id = parsed[0]
         if class_id not in class_counts:
             raise DatasetExportError(
                 f"Unmapped YOLO class ID {class_id} for sample {sample_id!r} line {line_no}."

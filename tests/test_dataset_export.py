@@ -968,8 +968,13 @@ def test_export_dataset_respects_restrictive_umask_and_rejects_corrupt_files(
     label_path = config.training_samples.directory / sample.label_filename
     original_label = label_path.read_bytes()
     label_path.write_text(f"{'9' * 4500} 0.5 0.5 0.5 0.5\n", encoding="utf-8")
-    with pytest.raises(DatasetExportError, match="Malformed YOLO class ID"):
+    with pytest.raises(DatasetExportError, match="class_id exceeds supported integer length"):
         export_dataset(config, tmp_path / "huge_cid_out")
+
+    # Underscore float literal is rejected cleanly.
+    label_path.write_text("14 0.5_0 0.5 0.5 0.5\n", encoding="utf-8")
+    with pytest.raises(DatasetExportError, match="Malformed YOLO label"):
+        export_dataset(config, tmp_path / "underscore_float_out")
     label_path.write_bytes(original_label)
 
     # 0-byte JPEG raises DatasetExportError cleanly.
@@ -1013,7 +1018,8 @@ def test_export_dataset_archive_preserves_hard_negative_empty_txt_and_sample_id_
     assert listed_ids == sorted(listed_ids)
 
     archive_path = tmp_path / "hn_archive.tar.gz"
-    report = export_dataset(config, archive_path, val_ratio=0.5, seed=42)
+    # seed=0 with val_ratio=0.3 puts both "a-b" and "a" in train so tar '-' vs '.' order is tested.
+    report = export_dataset(config, archive_path, val_ratio=0.3, seed=0)
     assert report.hard_negative_count == 1
     assert report.total_samples == 3
     assert report.curated_count == 1
@@ -1021,6 +1027,8 @@ def test_export_dataset_archive_preserves_hard_negative_empty_txt_and_sample_id_
     with tarfile.open(archive_path, "r:gz") as tf:
         names = [m.name for m in tf.getmembers()]
         assert names == sorted(names)
+        assert names.index("images/train/a-b.jpg") < names.index("images/train/a.jpg")
+        assert names.index("labels/train/a-b.txt") < names.index("labels/train/a.txt")
         hn_entries = [n for n in names if n.endswith(f"/{s2.sample_id}.txt")]
         assert len(hn_entries) == 1
         extracted = tf.extractfile(hn_entries[0])
